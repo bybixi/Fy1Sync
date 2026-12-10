@@ -21,6 +21,7 @@ import { SOURCE_ROLES, type MediaDescriptor, type PlatformId, type SourceRole } 
 import { LAST_SOURCES_STORAGE_KEY, lastSource, loadLastSources, saveLastSources, type LastSources } from '../app/lastSources'
 import type { BufferState } from '../../electron/bufferManager'
 import type { LoginPlatform, LoginStatus } from '../../electron/login'
+import { YOUTUBE_WEB_PLAYER_PARTITION } from '../../electron/youtubeWebPlayerContracts'
 import { streamFailureHint } from '../../server/networkFailure'
 import { displayError, errorDetails, errorMessage, type ErrorDetails } from '../core/errorDetails'
 import { notifyLoginStateChanged, subscribeLoginStateChanged } from '../core/loginEvents'
@@ -514,8 +515,90 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     let generation = session.beginSourceChange(role)
     const platformOf = parsed.platform
     try {
-      // Most YouTube live streams reject anonymous sessions with misleading bot-check / network errors.
-      // Check YouTube login status first so signed-out viewers are prompted to sign in immediately.
+      const youtubeMode = session.settings.youtubePlaybackMode ?? 'auto'
+      if (parsed.platform === 'youtube' && (youtubeMode === 'auto' || youtubeMode === 'browser')) {
+        const prepared = await apiClient.prepareYouTubeWebPlayer(role, parsed.url).catch((caught) => ({
+          ok: false as const,
+          code: 'ipc-error',
+          message: errorMessage(caught) || '无法启动 YouTube 官网播放器',
+          detail: errorDetails(caught),
+        }))
+        if (generation !== session.sourceRevision(role) || loads.current[role] !== request) return false
+        const preparedUrl = prepared.ok && typeof prepared.value?.url === 'string' && prepared.value.url.trim().length > 0
+          ? prepared.value.url
+          : null
+        if (prepared.ok && preparedUrl) {
+          const descriptor: MediaDescriptor = {
+            kind: 'youtube-web',
+            url: preparedUrl,
+            input: input.trim(),
+            label: parsed.label,
+            loop: false,
+            viaProxy: false,
+            platform: 'youtube',
+            youtubeWebPartition: prepared.value.partition || YOUTUBE_WEB_PLAYER_PARTITION,
+            ...(prepared.value.channel ? { sourceChannel: prepared.value.channel } : {}),
+          }
+          onSourceAttaching?.(role)
+          const loading = session.loadSource(role, descriptor)
+          generation = session.sourceRevision(role)
+          notesRevision.current[role] = generation
+          patch(role, { notes: [], qualityDowngrade: null })
+          await loading
+          const attached = await finishAttachment(role, generation, request)
+          if (generation !== session.sourceRevision(role) || loads.current[role] !== request) return false
+          if (attached) return true
+          const webError = session.engine.getState()[role].error
+          const webErrorCode = typeof (webError?.detail as { code?: unknown } | undefined)?.code === 'string'
+            ? (webError?.detail as { code: string }).code
+            : undefined
+          if (webErrorCode === 'login-required') {
+            patch(role, {
+              problem: {
+                message: webError?.message || YOUTUBE_LOGIN_REQUIRED_PROBLEM.message,
+                hint: YOUTUBE_LOGIN_REQUIRED_PROBLEM.hint,
+                code: 'login-required',
+                reason: 'sign-in',
+                platform: 'youtube',
+                ...(webError?.detail ? { detail: errorDetails(webError) } : {}),
+              },
+            })
+            void offerLogin(role, 'youtube', generation, true)
+            return false
+          }
+          if (youtubeMode === 'browser') {
+            patch(role, {
+              problem: {
+                message: webError?.message || 'YouTube 官网播放器载入失败，请重试',
+                code: webErrorCode ?? 'playback-error',
+                platform: 'youtube',
+                ...(webError?.detail ? { detail: errorDetails(webError) } : {}),
+              },
+            })
+            return false
+          }
+          void apiClient.stopYouTubeWebPlayer(role).catch(() => {})
+          session.notice('info', 'YouTube 官网播放器载入失败，已自动切换为原生缓冲模式')
+          session.endSourceChange(role, generation)
+          generation = session.beginSourceChange(role)
+        } else if (youtubeMode === 'browser') {
+          const failed = !prepared.ok ? prepared : { code: 'upstream-error', message: '无法启动 YouTube 官网播放器' }
+          patch(role, {
+            problem: {
+              message: failed.message || '无法启动 YouTube 官网播放器',
+              hint: streamFailureHint(failed.code),
+              code: failed.code,
+              platform: 'youtube',
+              detail: errorDetails(failed),
+            },
+          })
+          return false
+        } else if (!prepared.ok) {
+          session.notice('info', 'YouTube 官网播放器暂不可用，已自动切换为原生缓冲模式')
+        }
+      }
+      // Most YouTube live streams reject anonymous native sessions with misleading bot-check / network errors.
+      // Check YouTube login status first so signed-out viewers are prompted to sign in immediately in native mode.
       if (parsed.platform === 'youtube') {
         const loginCheck = await apiClient.loginStatus().catch(() => null)
         if (generation !== session.sourceRevision(role) || loads.current[role] !== request) return false
@@ -1129,6 +1212,30 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     reloadAfterImport,
     resolveRetryInput,
     session,
+  ])
+
+  useEffect(() => {
+    for (const role of SOURCE_ROLES) {
+      const current = live.current[role]
+      if (current.busy || current.loggingIn || current.login === 'youtube') continue
+      const media = snapshot.media[role]
+      if (media.descriptor?.kind !== 'youtube-web' || media.status !== 'error') continue
+      const code = typeof (media.error?.detail as { code?: unknown } | undefined)?.code === 'string'
+        ? (media.error?.detail as { code: string }).code
+        : undefined
+      if (code === 'login-required') {
+        void offerLogin(role, 'youtube', session.sourceRevision(role), true)
+      }
+    }
+  }, [
+    offerLogin,
+    session,
+    snapshot.media.official.status,
+    snapshot.media.official.error,
+    snapshot.media.official.descriptor?.kind,
+    snapshot.media.commentary.status,
+    snapshot.media.commentary.error,
+    snapshot.media.commentary.descriptor?.kind,
   ])
 
   const clearProblem = useCallback((role: SourceRole) => {

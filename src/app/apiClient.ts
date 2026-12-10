@@ -123,6 +123,21 @@ export class ApiClient {
       ...(expected?.expectedUrl !== undefined ? { expectedUrl: expected.expectedUrl } : {}),
     })
   }
+  prepareYouTubeWebPlayer(role: SourceRole, input: string) {
+    return this.request('prepareYouTubeWebPlayer', { role, input })
+  }
+  stopYouTubeWebPlayer(role: SourceRole) {
+    return this.request('stopYouTubeWebPlayer', { role })
+  }
+  setYouTubeWebMuted(role: SourceRole, muted: boolean) {
+    return this.request('setYouTubeWebMuted', { role, muted })
+  }
+  captureYouTubeWebFrame(role: SourceRole, maxWidth?: number) {
+    return this.request('captureYouTubeWebFrame', {
+      role,
+      ...(maxWidth !== undefined ? { maxWidth } : {}),
+    })
+  }
   reconnectDanmaku(room: string) { return this.request('reconnectDanmaku', { room }) }
   async login(platform: LoginPlatform) {
     const result = await this.request('login', { platform })

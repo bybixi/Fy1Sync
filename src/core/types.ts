@@ -11,7 +11,7 @@ export const SOURCE_ROLES: readonly SourceRole[] = ['official', 'commentary']
 export const MIN_SYNC_CONFIDENCE = 0.82
 
 /** How a media URL should be handed to the player. */
-export type MediaKind = 'progressive' | 'hls' | 'file' | 'test'
+export type MediaKind = 'progressive' | 'hls' | 'file' | 'test' | 'youtube-web'
 
 /** A resolved, playable media descriptor. */
 export type MediaDescriptor = {
@@ -57,6 +57,8 @@ export type MediaDescriptor = {
   directHeaders?: Record<string, string>
   /** True when `label` was explicitly named by the user rather than derived from hostname. */
   customLabel?: boolean
+  /** Dedicated Electron session partition when using YouTube official web player mode. */
+  youtubeWebPartition?: string
 }
 
 export type PlatformId = 'youtube' | 'twitch' | 'douyu' | 'bilibili' | 'huya' | 'douyin' | 'direct' | 'file' | 'test'

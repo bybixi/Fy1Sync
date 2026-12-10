@@ -10,6 +10,29 @@ function withinSeekThreshold(delta: number, threshold: number): boolean {
   return threshold === 0 ? delta === 0 : delta <= threshold + SEEK_FLOAT_EPSILON
 }
 
+export interface MediaControlTarget {
+  readonly readyState: number
+  readonly paused: boolean
+  readonly seeking: boolean
+  readonly ended: boolean
+  readonly duration: number
+  readonly buffered: TimeRanges
+  readonly seekable: TimeRanges
+  readonly currentSrc: string
+  readonly videoWidth: number
+  readonly videoHeight: number
+  currentTime: number
+  playbackRate: number
+  volume: number
+  muted: boolean
+  play(): Promise<void>
+  pause(): void
+  getAttribute?(name: string): string | null
+  getVideoPlaybackQuality?(): { droppedVideoFrames: number; totalVideoFrames: number }
+  addEventListener(type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions): void
+  removeEventListener(type: string, listener: EventListenerOrEventListenerObject, options?: boolean | EventListenerOptions): void
+}
+
 export interface PlaybackSeekOptions {
   /** Override landing tolerance in seconds (defaults to SEEK_TOLERANCE_SECONDS for coarse seeks). */
   toleranceSeconds?: number
@@ -20,7 +43,7 @@ export interface PlaybackSeekOptions {
 export interface PlaybackSeekResult { ok: boolean; target: number | null; clamped: boolean; reason: 'unavailable' | 'cancelled' | 'timeout' | null; detail?: ErrorDetails }
 export interface NativePipResult { ok: boolean; active: boolean; reason: 'unsupported' | 'not-ready' | 'user-gesture-required' | 'failed' | null; detail?: ErrorDetails }
 
-function videoBufferedEnd(video: HTMLVideoElement): number | null {
+function videoBufferedEnd(video: MediaControlTarget): number | null {
   const { buffered, currentTime } = video
   if (!buffered || buffered.length === 0) return null
   for (let index = 0; index < buffered.length; index += 1) {
@@ -35,7 +58,7 @@ function videoBufferedEnd(video: HTMLVideoElement): number | null {
 export class PlaybackControls {
   private cancelSeek: (() => void) | null = null
   private disposed = false
-  constructor(readonly video: HTMLVideoElement, private readonly isLive?: () => boolean | undefined, private readonly timeoutMs = 8_000,
+  constructor(readonly video: MediaControlTarget, private readonly isLive?: () => boolean | undefined, private readonly timeoutMs = 8_000,
     private readonly livePosition: () => number | null = () => null) {}
   async seekBy(seconds: number, options?: PlaybackSeekOptions): Promise<PlaybackSeekResult> {
     if (!Number.isFinite(seconds) || Math.abs(seconds) > 86_400) return this.unavailable()
@@ -45,7 +68,7 @@ export class PlaybackControls {
     const timebase = readTimebase(this.video, this.isLive?.())
     if (!timebase) return this.unavailable()
     const bufferedEnd = videoBufferedEnd(this.video)
-    const src = this.video.currentSrc || this.video.getAttribute('src') || ''
+    const src = this.video.currentSrc || this.video.getAttribute?.('src') || ''
     const localBuffer = src.includes('/buffer/')
     const target = bufferedEnd !== null || localBuffer
       ? liveSyncTarget(timebase, { bufferedEnd, livePosition: this.livePosition(), currentTime: this.video.currentTime, localBuffer })
@@ -62,7 +85,7 @@ export class PlaybackControls {
     if (!timebase) return Promise.resolve(this.unavailable())
     this.cancelSeek?.()
     const bufferedEnd = videoBufferedEnd(this.video)
-    const src = this.video.currentSrc || this.video.getAttribute('src') || ''
+    const src = this.video.currentSrc || this.video.getAttribute?.('src') || ''
     const next = bufferedEnd !== null || src.includes('/buffer/')
       ? clampLiveUserSeek(target, timebase, { bufferedEnd, livePosition: this.livePosition(), currentTime: this.video.currentTime, localBuffer: src.includes('/buffer/') })
       : clampPlayableSeek(target, timebase, this.livePosition())
@@ -108,13 +131,18 @@ export class PlaybackControls {
     })
   }
   supportsNativePip(): boolean {
-    return !this.disposed && this.video.ownerDocument.pictureInPictureEnabled === true
+    if (this.disposed || typeof HTMLVideoElement === 'undefined' || !(this.video instanceof HTMLVideoElement)) {
+      return false
+    }
+    return this.video.ownerDocument?.pictureInPictureEnabled === true
       && typeof this.video.requestPictureInPicture === 'function' && !this.video.disablePictureInPicture
   }
   /** Invoke directly from the gesture handler so transient activation is preserved. */
   async toggleNativePip(): Promise<NativePipResult> {
+    if (!this.supportsNativePip() || !(this.video instanceof HTMLVideoElement)) {
+      return { ok: false, active: false, reason: 'unsupported' }
+    }
     const document = this.video.ownerDocument
-    if (!this.supportsNativePip()) return { ok: false, active: false, reason: 'unsupported' }
     if (this.video.readyState < 1 || !this.video.videoWidth) return { ok: false, active: false, reason: 'not-ready' }
     try {
       if (document.pictureInPictureElement === this.video) await document.exitPictureInPicture()

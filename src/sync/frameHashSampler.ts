@@ -112,8 +112,35 @@ interface RecentContinuityChange {
   preBoundary: Anchor
   atWall: number
 }
+export interface WebSamplerFrame {
+  width: number
+  height: number
+  pixels: Uint8ClampedArray | Uint8Array
+  mediaTime: number
+  wallTime: number
+}
+export interface SamplerControlTarget {
+  readonly paused: boolean
+  readonly seeking: boolean
+  readonly ended: boolean
+  readonly readyState: number
+  readonly playbackRate: number
+  readonly videoWidth: number
+  readonly videoHeight: number
+  readonly currentTime: number
+}
 interface SamplerOptions {
   video(role: SourceRole): HTMLVideoElement
+  /** Control/state target for `role` (defaults to `video(role)`). Used so web-player roles expose virtual media state. */
+  controlTarget?(role: SourceRole): SamplerControlTarget
+  /** True when `role` is backed by a web player pushing external frames instead of `<video>` readbacks. */
+  isWebPlayer?(role: SourceRole): boolean
+  /** Subscribe to external 128x72 RGBA frames for `role` when `isWebPlayer(role)` is true. */
+  subscribeWebFrames?(
+    role: SourceRole,
+    listener: (frame: WebSamplerFrame) => void,
+    options?: { maxWidth?: number; intervalMs?: number },
+  ): () => void
   revision(role: SourceRole): CaptureRevision
   config(): FrameHashConfig
   /** Roles that should be sampled; defaults to both roles for dual-stream local matching. */
@@ -150,6 +177,37 @@ const SOFT_ERROR_COOLDOWN_MS = 500
 const BOUNDARY_CORRELATION_WINDOW_MS = 5_000
 const MAX_LIVE_SCENE_EVIDENCE_AGE_MS = 1_500
 const SCENE_CHECK_TIMEOUT_MS = 1_500
+const MAX_GUEST_WALL_DRIFT_MS = 250
+const WEB_FRAME_MAX_WIDTH = 128
+const WEB_FRAME_INTERVAL_MS = 66
+
+function cropWebFrameRgba(
+  frame: WebSamplerFrame,
+  roi: RoiRect,
+): { width: number; height: number; pixels: Uint8ClampedArray } | null {
+  const srcWidth = Math.floor(frame.width)
+  const srcHeight = Math.floor(frame.height)
+  const expectedBytes = srcWidth * srcHeight * 4
+  if (srcWidth <= 0 || srcHeight <= 0 || !frame.pixels || frame.pixels.byteLength < expectedBytes) return null
+  const isFullFrame = roi.x <= 1e-6 && roi.y <= 1e-6 && roi.w >= 1 - 1e-6 && roi.h >= 1 - 1e-6
+  if (isFullFrame) {
+    const out = new Uint8ClampedArray(expectedBytes)
+    out.set(frame.pixels.subarray(0, expectedBytes))
+    return { width: srcWidth, height: srcHeight, pixels: out }
+  }
+  const sx = Math.max(0, Math.min(srcWidth - 1, Math.floor(roi.x * srcWidth)))
+  const sy = Math.max(0, Math.min(srcHeight - 1, Math.floor(roi.y * srcHeight)))
+  const cw = Math.max(1, Math.min(srcWidth - sx, Math.round(roi.w * srcWidth)))
+  const ch = Math.max(1, Math.min(srcHeight - sy, Math.round(roi.h * srcHeight)))
+  const out = new Uint8ClampedArray(cw * ch * 4)
+  const srcRowBytes = srcWidth * 4
+  const dstRowBytes = cw * 4
+  for (let row = 0; row < ch; row += 1) {
+    const srcOffset = (sy + row) * srcRowBytes + sx * 4
+    out.set(frame.pixels.subarray(srcOffset, srcOffset + dstRowBytes), row * dstRowBytes)
+  }
+  return { width: cw, height: ch, pixels: out }
+}
 
 /**
  * Shared single-grabber frame hub feeding both local dual-stream matching and
@@ -167,6 +225,8 @@ export class FrameHashSampler {
     official: new FrameGrabber(() => performance.now()), commentary: new FrameGrabber(() => performance.now()),
   }
   private readonly stops: (() => void)[] = []
+  private readonly webFrameStops: Record<SourceRole, (() => void) | null> = { official: null, commentary: null }
+  private readonly guestClockOffset: Record<SourceRole, number | null> = { official: null, commentary: null }
   private readonly observations: Partial<Record<SourceRole, CaptureObservation>> = {}
   private readonly historyVersion = { official: 0, commentary: 0 }
   private readonly shortWindowVersion = { official: 0, commentary: 0 }
@@ -194,6 +254,7 @@ export class FrameHashSampler {
     for (const role of SOURCE_ROLES) {
       const video = options.video(role)
       this.stops.push(startFrameLoop(video, 60, (media, timing) => {
+        if (this.options.isWebPlayer?.(role)) return
         const allowed = options.activeRoles?.() ?? SOURCE_ROLES
         if (!allowed.includes(role) || !this.canCapture(role) || this.fatalError || !this.worker
           || performance.now() < this.softErrorUntil || !Number.isFinite(media)) return
@@ -248,7 +309,100 @@ export class FrameHashSampler {
         })
       }))
     }
+    this.refreshWebFrameSubscriptions()
     this.options.onStatus('正在寻找共同画面')
+  }
+
+  private mediaTarget(role: SourceRole): SamplerControlTarget {
+    return this.options.controlTarget ? this.options.controlTarget(role) : this.options.video(role)
+  }
+
+  /** Attach or detach web-player frame subscriptions when a role switches between native and web player. */
+  refreshWebFrameSubscriptions(): void {
+    if (this.disposed) return
+    for (const role of SOURCE_ROLES) {
+      const wantsWeb = Boolean(this.options.isWebPlayer?.(role) && this.options.subscribeWebFrames)
+      const activeStop = this.webFrameStops[role]
+      if (wantsWeb && !activeStop) {
+        this.webFrameStops[role] = this.options.subscribeWebFrames!(
+          role,
+          frame => this.handleWebFrame(role, frame),
+          { maxWidth: WEB_FRAME_MAX_WIDTH, intervalMs: WEB_FRAME_INTERVAL_MS },
+        )
+      } else if (!wantsWeb && activeStop) {
+        this.webFrameStops[role] = null
+        this.guestClockOffset[role] = null
+        activeStop()
+      }
+    }
+  }
+
+  private mapGuestWallTime(role: SourceRole, guestWallTime: number): number {
+    const hostNow = performance.now()
+    if (!Number.isFinite(guestWallTime)) return hostNow
+    const candidateOffset = hostNow - guestWallTime
+    let offset = this.guestClockOffset[role]
+    if (offset === null || candidateOffset < offset) {
+      offset = candidateOffset
+      this.guestClockOffset[role] = offset
+      return hostNow
+    }
+    const mapped = guestWallTime + offset
+    if (hostNow - mapped > MAX_GUEST_WALL_DRIFT_MS) {
+      this.guestClockOffset[role] = candidateOffset
+      return hostNow
+    }
+    return mapped
+  }
+
+  private handleWebFrame(role: SourceRole, frame: WebSamplerFrame): void {
+    if (!this.options.isWebPlayer?.(role)) return
+    const allowed = this.options.activeRoles?.() ?? SOURCE_ROLES
+    const media = frame.mediaTime
+    if (!allowed.includes(role) || !this.canCapture(role) || this.fatalError || !this.worker
+      || performance.now() < this.softErrorUntil || !Number.isFinite(media)) return
+    const presented = this.mapGuestWallTime(role, frame.wallTime)
+    const observation = this.observe(role, media, presented)
+    this.anchors[role] = observation
+    const interval = this.active ? 0 : allowed.length === 1 ? 0.19 : 1 / 15
+    if (media < this.lastCapture[role] - 0.05) this.lastCapture[role] = -Infinity
+    if (media - this.lastCapture[role] < interval || this.inFlight[role] !== null) return
+    const { regions, masks } = this.options.config()
+    const roi = regions[role] ?? FULL_FRAME_ROI
+    const cropped = cropWebFrameRgba(frame, roi)
+    if (!cropped) return
+    this.lastCapture[role] = media
+    const capturedAt = this.monotonicNow()
+    const historyVersion = this.historyVersion[role]
+    const shortWindowVersion = this.shortWindowVersion[role]
+    const id = ++this.id
+    const seq = ++this.frameSeq[role]
+    this.inFlight[role] = {
+      id,
+      seq,
+      epoch: observation.shortEpoch,
+      capturedAt,
+      historyVersion,
+      shortWindowVersion,
+      seekRevision: observation.seekRevision,
+      nativeSeekRevision: observation.nativeSeekRevision,
+      readinessDropRevision: observation.readinessDropRevision,
+    }
+    const sent = this.post({
+      type: 'frame',
+      id,
+      role,
+      pts: media,
+      wall: presented,
+      capturedAt,
+      epoch: observation.shortEpoch,
+      seq,
+      width: cropped.width,
+      height: cropped.height,
+      pixels: cropped.pixels,
+      masks,
+    }, [cropped.pixels.buffer as ArrayBuffer])
+    if (!sent && this.inFlight[role]?.seq === seq) this.inFlight[role] = null
   }
 
   private resolveAllPendingNull(): void {
@@ -268,6 +422,7 @@ export class FrameHashSampler {
     }
     for (const role of SOURCE_ROLES) {
       delete this.observations[role]
+      this.guestClockOffset[role] = null
       this.pendingExternalJump[role] = null
       this.recentContinuityChange[role] = null
       ++this.frameSeq[role]
@@ -367,6 +522,7 @@ export class FrameHashSampler {
     }
     for (const role of SOURCE_ROLES) {
       delete this.observations[role]
+      this.guestClockOffset[role] = null
       this.pendingExternalJump[role] = null
       this.recentContinuityChange[role] = null
       ++this.frameSeq[role]
@@ -419,6 +575,7 @@ export class FrameHashSampler {
   resetRole(role: SourceRole): void {
     delete this.observations[role]
     delete this.anchors[role]
+    this.guestClockOffset[role] = null
     this.pendingExternalJump[role] = null
     this.recentContinuityChange[role] = null
     this.lastCapture[role] = -Infinity
@@ -446,7 +603,7 @@ export class FrameHashSampler {
   }
 
   private captureEpochs(role: SourceRole) {
-    const video = this.options.video(role)
+    const video = this.mediaTarget(role)
     const {
       sourceGeneration,
       attachmentGeneration = 0,
@@ -469,7 +626,7 @@ export class FrameHashSampler {
 
   private observe(role: SourceRole, media: number, wall: number): CaptureObservation {
     const previous = this.observations[role]
-    const next = { ...this.captureEpochs(role), media, wall, rate: this.options.video(role).playbackRate }
+    const next = { ...this.captureEpochs(role), media, wall, rate: this.mediaTarget(role).playbackRate }
     const existingPending = this.pendingExternalJump[role]
     if (existingPending && (existingPending.historyEpoch !== next.historyEpoch || wall - existingPending.atWall > BOUNDARY_CORRELATION_WINDOW_MS)) {
       this.pendingExternalJump[role] = null
@@ -552,7 +709,7 @@ export class FrameHashSampler {
   }
 
   private canCapture(role: SourceRole): boolean {
-    const video = this.options.video(role)
+    const video = this.mediaTarget(role)
     return !this.disposed && !this.options.paused?.(role, this.active)
       && !video.paused && !video.seeking && !video.ended && video.readyState >= (this.active ? 3 : 2)
       && video.videoWidth > 0 && video.videoHeight > 0
@@ -568,7 +725,7 @@ export class FrameHashSampler {
   }
 
   private peerHistoryVersion(role: SourceRole): number | null {
-    const video = this.options.video(role)
+    const video = this.mediaTarget(role)
     if (!(this.options.activeRoles?.() ?? SOURCE_ROLES).includes(role) || this.options.paused?.(role, false)
       || video.seeking || video.videoWidth === 0 || video.videoHeight === 0 || !Number.isFinite(video.currentTime)) return null
     this.observe(role, video.currentTime, performance.now())
@@ -659,7 +816,7 @@ export class FrameHashSampler {
 
     const perfBefore = performance.now()
     for (const role of SOURCE_ROLES) {
-      const video = this.options.video(role)
+      const video = this.mediaTarget(role)
       if (!Number.isFinite(video.currentTime)) return { status: 'insufficient' }
       this.observe(role, video.currentTime, perfBefore)
     }
@@ -760,7 +917,7 @@ export class FrameHashSampler {
 
     const perfAfter = performance.now()
     for (const role of SOURCE_ROLES) {
-      const video = this.options.video(role)
+      const video = this.mediaTarget(role)
       if (!Number.isFinite(video.currentTime)) return { status: 'insufficient' }
       this.observe(role, video.currentTime, perfAfter)
     }
@@ -898,7 +1055,7 @@ export class FrameHashSampler {
     this.active = true
     const started = performance.now()
     for (const role of SOURCE_ROLES) {
-      const video = this.options.video(role)
+      const video = this.mediaTarget(role)
       if (this.observations[role] && Number.isFinite(video.currentTime)) {
         this.observe(role, video.currentTime, started)
       }
@@ -1028,6 +1185,12 @@ export class FrameHashSampler {
     }
     for (const stop of this.stops) stop()
     for (const role of SOURCE_ROLES) {
+      const stopWeb = this.webFrameStops[role]
+      if (stopWeb) {
+        this.webFrameStops[role] = null
+        stopWeb()
+      }
+      this.guestClockOffset[role] = null
       this.lastAckedFrame[role] = null
       this.grabbers[role].dispose()
     }

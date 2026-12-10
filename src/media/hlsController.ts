@@ -13,7 +13,7 @@ import { describeLevels, type QualityOption, type RawLevel } from './quality'
 import { errorDetails, type ErrorDetails } from '../core/errorDetails'
 import type { HlsConfig, LevelDetails, Loader, LoaderCallbacks, LoaderConfiguration, Part, PlaylistLoaderContext } from 'hls.js'
 
-export type AttachMode = 'native' | 'hlsjs'
+export type AttachMode = 'native' | 'hlsjs' | 'youtube-web'
 
 export interface MediaError {
   fatal: boolean

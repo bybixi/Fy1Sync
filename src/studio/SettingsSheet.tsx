@@ -11,6 +11,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { createFeedbackReport } from '../app/diagnosticReport'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import type { YouTubePlaybackMode } from '../app/settings'
 import type { DecoderPreferenceState, DecoderPreferenceUpdate } from '../../electron/decoderPreferences'
 import type { HardwareAccelerationDisableReason, HardwareAccelerationState } from '../../electron/startupGuard'
 import { isWindows } from '../app/platform'
@@ -331,6 +332,7 @@ function YouTubeAccount(): React.ReactNode {
         </p>
       )}
       <p className="muted">观看会员直播或提示需要验证时，请点击「{youtube?.loggedIn ? '重新登录' : '登录'}」通过独立窗口登录 YouTube（支持系统 Chrome、Edge 或 Firefox，比浏览器导入更稳定）</p>
+      <p className="muted">使用 YouTube 官网播放器模式时，公开直播无需登录即可观看；登录账号后会自动同步到官网播放器（适用于会员直播、验证提示或去广告）。</p>
       {message && <p className="muted" role="status">{message}</p>}
       {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
       {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
@@ -751,6 +753,8 @@ function SourceNetworkRules({ rules, onRemove, disabled, editor, onEdit, onSelec
 }
 
 function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'networkDraft' | 'leave' | 'onContinue'>): React.ReactNode {
+  const session = useSession()
+  const { settings } = useSessionSnapshot()
   const mounted = useMounted()
   const [values, setValues] = useState<{ saved: NetworkPreferenceState; draft: NetworkDraftValues } | null>(null)
   const [pending, setPending] = useState(true)
@@ -933,6 +937,20 @@ function Network({ networkDraft, leave, onContinue }: Pick<NetworkNavigation, 'n
       )}
       {proxy?.fallbackReason === 'proxy-resolution-failed' && <p className="note-warn">无法读取系统代理，请检查系统代理设置</p>}
       <p className="muted">选择「按平台连接」时，YouTube 和 Twitch 默认使用系统代理，也可分别指定专用代理。</p>
+      <div className="field-stack">
+        <span className="field-label">YouTube 播放模式</span>
+        <Segmented<YouTubePlaybackMode>
+          label="YouTube 播放模式"
+          value={settings.youtubePlaybackMode ?? 'auto'}
+          onChange={(youtubePlaybackMode) => session.updateSettings({ youtubePlaybackMode })}
+          options={[
+            { value: 'auto', label: '自动（优先官网）' },
+            { value: 'browser', label: '官网播放器' },
+            { value: 'native', label: '原生缓冲' },
+          ]}
+        />
+        <p className="muted">优先使用 YouTube 官方网页播放器（公开直播免登录，支持高码率与 4K/2K 60fps）；需要局域网投屏、增强画中画或独立副屏镜像时可切换为原生缓冲。</p>
+      </div>
       {state && <>
       <Switch label="国内平台直接连接" detail="适用于按平台连接，保存后下次载入直播间生效"
         checked={domesticRouting === 'direct'} disabled={pending} onChange={on => updateDraft(previous => ({ ...previous, domesticRouting: on ? 'direct' : 'system' }))} />

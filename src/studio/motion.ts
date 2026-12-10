@@ -110,7 +110,7 @@ const STRIP_ATTRS = [
  * The ghost root is always `aria-hidden="true"` + `inert` + `pointer-events: none`.
  */
 const STRIP_ROLES = new Set(['dialog', 'alertdialog', 'status', 'alert', 'log', 'region'])
-const SKIP_MEDIA_TAGS = new Set(['VIDEO', 'AUDIO', 'IFRAME', 'SCRIPT'])
+const SKIP_MEDIA_TAGS = new Set(['VIDEO', 'AUDIO', 'IFRAME', 'SCRIPT', 'WEBVIEW'])
 
 export interface ScrollPair {
   target: HTMLElement
@@ -263,7 +263,7 @@ export function sanitizeExitGhostClone(clone: HTMLElement, source?: HTMLElement)
     }
   }
 
-  for (const media of clone.querySelectorAll('video, audio, iframe, script')) {
+  for (const media of clone.querySelectorAll('video, audio, iframe, script, webview')) {
     media.remove()
   }
 
@@ -284,11 +284,21 @@ export function snapshotVisualToCanvas(
   width: number,
   height: number,
   crop?: { sx: number; sy: number; sw: number; sh: number },
+  options?: { isWebPlayer?: boolean },
 ): HTMLCanvasElement | null {
-  if (!media || width <= 0 || height <= 0) return null
+  if (!media || width <= 0 || height <= 0 || options?.isWebPlayer) return null
   if (media instanceof HTMLVideoElement) {
+    if (
+      media.dataset?.youtubeWeb === 'true'
+      || media.getAttribute('data-attach-mode') === 'youtube-web'
+      || media.closest?.('[data-pip-web-player="true"]')
+    ) {
+      return null
+    }
     if (media.readyState < 2 || media.videoWidth <= 0 || media.videoHeight <= 0) return null
-  } else if (media.width <= 0 || media.height <= 0) {
+  } else if (media instanceof HTMLCanvasElement) {
+    if (media.width <= 0 || media.height <= 0) return null
+  } else {
     return null
   }
   const canvas = document.createElement('canvas')

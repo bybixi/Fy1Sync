@@ -1,0 +1,547 @@
+import { session, type IpcMain, type IpcMainInvokeEvent, type ProxyConfig, type Session, type WebContents } from 'electron'
+import type { MediaNetworkOptions } from '../server/mediaNetworkOptions'
+import { parseYouTubeUrl } from '../server/platforms/youtube'
+import type { SourceRole } from '../src/core/types'
+import { trustedSender } from './ipc'
+import type { LoginStatus, YoutubeCookieSession } from './cookies'
+import {
+  YOUTUBE_WEB_PLAYER_IPC_CHANNEL,
+  YOUTUBE_WEB_PLAYER_PARTITION,
+  type PrepareYouTubeWebPlayerResult,
+} from './youtubeWebPlayerContracts'
+
+export const YOUTUBE_THEATER_CSS = `
+html, body {
+  overflow: hidden !important;
+  background: #000 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+}
+#masthead-container,
+#secondary,
+#below,
+#guide,
+tp-yt-app-drawer,
+ytd-mini-guide-renderer,
+ytd-popup-container,
+ytd-consent-bump-v2-lightbox,
+ytd-enforcement-message-view-model,
+ytd-merch-shelf-renderer,
+#chat,
+#chat-container,
+.ytp-chrome-top,
+.ytp-chrome-bottom,
+.ytp-gradient-top,
+.ytp-gradient-bottom,
+.ytp-watermark,
+.ytp-ce-element,
+.ytp-pause-overlay,
+.ytp-bezel,
+.ytp-bezel-text-wrapper,
+.ytp-suggested-action,
+.ytp-cards-teaser,
+.ytp-paid-content-overlay,
+.ytp-fullscreen-grid,
+.iv-branding {
+  display: none !important;
+  visibility: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+#movie_player,
+.html5-video-player {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  max-width: 100vw !important;
+  max-height: 100vh !important;
+  background: #000 !important;
+  z-index: 2147483640 !important;
+}
+#movie_player .html5-video-container,
+.html5-video-player .html5-video-container {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+}
+#movie_player video.html5-main-video,
+.html5-video-player video.html5-main-video {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  left: 0 !important;
+  top: 0 !important;
+  object-fit: contain !important;
+  background: #000 !important;
+}
+`.trim()
+
+export interface ParsedYouTubeWebTarget {
+  url: string
+  videoId?: string
+  channel?: string
+}
+
+export function parseYouTubeWebPlayerTarget(input: string): ParsedYouTubeWebTarget | null {
+  if (typeof input !== 'string' || !input.trim() || input.length > 2048) return null
+  const canonical = parseYouTubeUrl(input)
+  if (!canonical) return null
+  try {
+    const parsed = new URL(canonical)
+    const videoId = parsed.pathname === '/watch' ? parsed.searchParams.get('v') ?? undefined : undefined
+    let channel: string | undefined
+    if (!videoId) {
+      const stripped = parsed.pathname.replace(/\/live$/, '').replace(/^\/+/, '')
+      if (stripped) channel = stripped
+    }
+    return {
+      url: canonical,
+      ...(videoId ? { videoId } : {}),
+      ...(channel ? { channel } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
+export interface YouTubeProxyAuth {
+  host: string
+  port: number
+  username: string
+  password: string
+}
+
+export interface YouTubeSessionProxyConfig {
+  proxyConfig: ProxyConfig
+  auth?: YouTubeProxyAuth
+}
+
+export function toChromiumProxyConfig(raw: string): YouTubeSessionProxyConfig | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    return null
+  }
+  if (!['http:', 'https:', 'socks5:'].includes(parsed.protocol) || !parsed.hostname) return null
+  const defaultPort = parsed.protocol === 'socks5:' ? 1080 : parsed.protocol === 'https:' ? 443 : 80
+  const port = parsed.port ? Number(parsed.port) : defaultPort
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null
+  const hostPort = parsed.hostname.includes(':') && !parsed.hostname.startsWith('[')
+    ? `[${parsed.hostname}]:${port}`
+    : `${parsed.hostname}:${port}`
+  const proxyRules = parsed.protocol === 'socks5:'
+    ? `socks5://${hostPort}`
+    : parsed.protocol === 'https:'
+      ? `https://${hostPort}`
+      : `http=${hostPort};https=${hostPort}`
+  const auth = parsed.username || parsed.password
+    ? {
+        host: parsed.hostname.toLowerCase(),
+        port,
+        username: decodeURIComponent(parsed.username),
+        password: decodeURIComponent(parsed.password),
+      }
+    : undefined
+  return {
+    proxyConfig: { mode: 'fixed_servers', proxyRules },
+    ...(auth ? { auth } : {}),
+  }
+}
+
+export function youtubeProxyConfigFromMedia(media: Readonly<MediaNetworkOptions>): YouTubeSessionProxyConfig {
+  if (media.routing === 'direct') {
+    return { proxyConfig: { mode: 'direct' } }
+  }
+  if (media.routing === 'custom' && media.proxyUrl) {
+    return toChromiumProxyConfig(media.proxyUrl) ?? { proxyConfig: { mode: 'system' } }
+  }
+  if (media.routing === 'platform' && media.youtubeProxyUrl) {
+    return toChromiumProxyConfig(media.youtubeProxyUrl) ?? { proxyConfig: { mode: 'system' } }
+  }
+  return { proxyConfig: { mode: 'system' } }
+}
+
+const MAIN_FRAME_YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be', 'www.youtu.be'])
+const SUBFRAME_ALLOWED_SUFFIXES = [
+  'youtube.com',
+  'youtube-nocookie.com',
+  'youtu.be',
+  'googlevideo.com',
+  'ytimg.com',
+  'ggpht.com',
+  'google.com',
+  'gstatic.com',
+]
+
+function hostMatchesSuffix(host: string, suffix: string): boolean {
+  return host === suffix || host.endsWith(`.${suffix}`)
+}
+
+export function isBlockedYouTubeSubresource(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    const host = parsed.hostname.toLowerCase()
+    if (!hostMatchesSuffix(host, 'youtube.com')) return false
+    return parsed.pathname === '/live_chat'
+      || parsed.pathname.startsWith('/live_chat/')
+      || parsed.pathname === '/live_chat_replay'
+      || parsed.pathname.startsWith('/live_chat_replay/')
+  } catch {
+    return false
+  }
+}
+
+export function isAllowedYouTubeGuestNavigation(rawUrl: string, isMainFrame: boolean): boolean {
+  if (rawUrl === 'about:blank') return true
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return false
+  if (isBlockedYouTubeSubresource(rawUrl)) return false
+  const host = parsed.hostname.toLowerCase()
+  if (isMainFrame) {
+    return MAIN_FRAME_YOUTUBE_HOSTS.has(host)
+  }
+  return SUBFRAME_ALLOWED_SUFFIXES.some(suffix => hostMatchesSuffix(host, suffix))
+}
+
+function isSourceRole(value: unknown): value is SourceRole {
+  return value === 'official' || value === 'commentary'
+}
+
+interface ApprovedSlot {
+  url: string
+  videoId?: string
+  channel?: string
+  muted: boolean
+}
+
+export interface YouTubeWebPlayerControllerOptions {
+  preloadPath: string
+  mediaOptions: () => Readonly<MediaNetworkOptions>
+  loginStatus: () => Promise<LoginStatus>
+  injectYoutubeCookies: (target: YoutubeCookieSession) => Promise<void>
+  stopBuffer?: (role: SourceRole) => Promise<void>
+  createSession?: (partition: string) => Session
+  allowDevTools?: boolean
+}
+
+export class YouTubeWebPlayerController {
+  private ytSession: Session | null = null
+  private sessionInitialized = false
+  private proxyAuth: YouTubeProxyAuth | undefined
+  private readonly approved = new Map<SourceRole, ApprovedSlot>()
+  private readonly guests = new Map<SourceRole, WebContents>()
+  private readonly guestRoles = new WeakMap<WebContents, SourceRole>()
+  private disposed = false
+  private readonly onDownload = (event: { preventDefault(): void }) => event.preventDefault()
+
+  constructor(private readonly options: YouTubeWebPlayerControllerOptions) {}
+
+  private ensureSession(): Session {
+    if (this.ytSession) return this.ytSession
+    const created = (this.options.createSession ?? (partition => session.fromPartition(partition, { cache: true })))(YOUTUBE_WEB_PLAYER_PARTITION)
+    this.ytSession = created
+    if (!this.sessionInitialized) {
+      this.sessionInitialized = true
+      created.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+      created.setPermissionCheckHandler(() => false)
+      created.setDevicePermissionHandler?.(() => false)
+      created.on('will-download', this.onDownload)
+      created.webRequest.onBeforeRequest((details, callback) => {
+        callback({ cancel: this.disposed || isBlockedYouTubeSubresource(details.url) })
+      })
+    }
+    return created
+  }
+
+  async refreshProxy(): Promise<void> {
+    if (this.disposed || !this.ytSession) return
+    const resolved = youtubeProxyConfigFromMedia(this.options.mediaOptions())
+    this.proxyAuth = resolved.auth
+    await this.ytSession.setProxy(resolved.proxyConfig)
+  }
+
+  async syncCookies(): Promise<boolean> {
+    if (this.disposed) return false
+    const target = this.ensureSession()
+    let loggedIn = false
+    try {
+      const status = await this.options.loginStatus()
+      loggedIn = Boolean(status.youtube?.loggedIn)
+    } catch {
+      loggedIn = false
+    }
+    await target.clearStorageData({ storages: ['cookies'] }).catch(() => {})
+    if (!loggedIn) return false
+    try {
+      await this.options.injectYoutubeCookies(target)
+      return true
+    } catch {
+      await target.clearStorageData({ storages: ['cookies'] }).catch(() => {})
+      return false
+    }
+  }
+
+  async prepare(role: SourceRole, input: string): Promise<PrepareYouTubeWebPlayerResult> {
+    if (this.disposed) throw new Error('YouTube 网页播放器服务已关闭')
+    if (!isSourceRole(role)) throw new Error('播放通道无效')
+    const target = parseYouTubeWebPlayerTarget(input)
+    if (!target) throw new Error('请输入有效的 YouTube 直播或频道链接')
+
+    const ytSession = this.ensureSession()
+    const resolved = youtubeProxyConfigFromMedia(this.options.mediaOptions())
+    this.proxyAuth = resolved.auth
+    await ytSession.setProxy(resolved.proxyConfig)
+    const loggedIn = await this.syncCookies()
+    if (this.disposed) throw new Error('YouTube 网页播放器服务已关闭')
+
+    await this.options.stopBuffer?.(role).catch(() => {})
+
+    const previousMuted = this.approved.get(role)?.muted ?? true
+    this.approved.set(role, {
+      url: target.url,
+      ...(target.videoId ? { videoId: target.videoId } : {}),
+      ...(target.channel ? { channel: target.channel } : {}),
+      muted: previousMuted,
+    })
+
+    return {
+      url: target.url,
+      partition: YOUTUBE_WEB_PLAYER_PARTITION,
+      loggedIn,
+      ...(target.videoId ? { videoId: target.videoId } : {}),
+      ...(target.channel ? { channel: target.channel } : {}),
+    }
+  }
+
+  isApprovedUrl(rawUrl: string): boolean {
+    const canonical = parseYouTubeUrl(rawUrl)
+    if (!canonical) return false
+    for (const slot of this.approved.values()) {
+      if (slot.url === canonical) return true
+    }
+    return false
+  }
+
+  private resolveRoleForUrl(rawUrl: string): SourceRole | null {
+    const canonical = parseYouTubeUrl(rawUrl)
+    if (canonical) {
+      for (const [role, slot] of this.approved.entries()) {
+        if (slot.url === canonical) return role
+      }
+    }
+    for (const [role] of this.approved.entries()) {
+      if (!this.guests.has(role)) return role
+    }
+    return this.approved.keys().next().value ?? null
+  }
+
+  handleWillAttachWebview(
+    event: { preventDefault(): void },
+    webPreferences: Record<string, unknown>,
+    params: Record<string, string>,
+  ): void {
+    if (this.disposed) {
+      event.preventDefault()
+      return
+    }
+    if (params.partition !== YOUTUBE_WEB_PLAYER_PARTITION || !this.isApprovedUrl(params.src ?? '')) {
+      event.preventDefault()
+      return
+    }
+    const ytSession = this.ensureSession()
+    delete webPreferences.preloadURL
+    webPreferences.preload = this.options.preloadPath
+    webPreferences.session = ytSession
+    webPreferences.nodeIntegration = false
+    webPreferences.nodeIntegrationInSubFrames = false
+    webPreferences.nodeIntegrationInWorker = false
+    webPreferences.contextIsolation = true
+    webPreferences.sandbox = true
+    webPreferences.webSecurity = true
+    webPreferences.allowRunningInsecureContent = false
+    webPreferences.navigateOnDragDrop = false
+    webPreferences.spellcheck = false
+    webPreferences.backgroundThrottling = false
+    webPreferences.devTools = Boolean(this.options.allowDevTools)
+  }
+
+  attachGuestWebContents(guest: WebContents): void {
+    if (this.disposed || guest.isDestroyed()) return
+    const role = this.resolveRoleForUrl(guest.getURL())
+    if (role) {
+      this.guests.set(role, guest)
+      this.guestRoles.set(guest, role)
+      const muted = this.approved.get(role)?.muted ?? true
+      guest.setAudioMuted(muted)
+    }
+
+    guest.setWindowOpenHandler(() => ({ action: 'deny' }))
+    guest.setIgnoreMenuShortcuts(true)
+    guest.on('will-attach-webview', event => event.preventDefault())
+    guest.on('will-prevent-unload', event => event.preventDefault())
+    guest.on('will-navigate', (event, url) => {
+      if (!isAllowedYouTubeGuestNavigation(url, true)) event.preventDefault()
+    })
+    guest.on('will-redirect', (event, url, _inPlace, isMainFrame) => {
+      if (!isAllowedYouTubeGuestNavigation(url, isMainFrame)) event.preventDefault()
+    })
+    guest.on('will-frame-navigate', event => {
+      if (!isAllowedYouTubeGuestNavigation(event.url, event.isMainFrame)) event.preventDefault()
+    })
+    guest.on('login', (event, _details, authInfo, callback) => {
+      if (!authInfo.isProxy || !this.proxyAuth) return
+      if (authInfo.host.toLowerCase() === this.proxyAuth.host && authInfo.port === this.proxyAuth.port) {
+        event.preventDefault()
+        callback(this.proxyAuth.username, this.proxyAuth.password)
+      }
+    })
+
+    const applyTheaterCss = () => {
+      if (guest.isDestroyed()) return
+      void guest.insertCSS(YOUTUBE_THEATER_CSS).catch(() => {})
+    }
+    guest.on('dom-ready', applyTheaterCss)
+    guest.on('did-navigate-in-page', applyTheaterCss)
+    guest.once('destroyed', () => {
+      const ownedRole = this.guestRoles.get(guest)
+      if (ownedRole && this.guests.get(ownedRole) === guest) {
+        this.guests.delete(ownedRole)
+      }
+    })
+  }
+
+  setMuted(role: SourceRole, muted: boolean): void {
+    const slot = this.approved.get(role)
+    if (slot) slot.muted = muted
+    const guest = this.guests.get(role)
+    if (guest && !guest.isDestroyed()) {
+      guest.setAudioMuted(muted)
+    }
+  }
+
+  async captureFrame(role: SourceRole, maxWidth = 3840): Promise<{ dataUrl: string; width: number; height: number }> {
+    const guest = this.guests.get(role)
+    if (!guest || guest.isDestroyed()) {
+      throw new Error('YouTube 网页播放器尚未就绪')
+    }
+    const clampedWidth = Math.max(160, Math.min(3840, Math.floor(Number.isFinite(maxWidth) ? maxWidth : 3840)))
+    let image = await guest.capturePage()
+    if (image.isEmpty()) throw new Error('当前视频帧不可用')
+    const size = image.getSize()
+    if (size.width > clampedWidth && size.width > 0) {
+      const targetHeight = Math.max(1, Math.round((size.height * clampedWidth) / size.width))
+      image = image.resize({ width: clampedWidth, height: targetHeight, quality: 'good' })
+    }
+    const finalSize = image.getSize()
+    return {
+      dataUrl: image.toDataURL(),
+      width: finalSize.width,
+      height: finalSize.height,
+    }
+  }
+
+  async stop(role: SourceRole): Promise<void> {
+    this.approved.delete(role)
+    this.guests.delete(role)
+  }
+
+  async reset(): Promise<void> {
+    this.approved.clear()
+    this.guests.clear()
+    if (this.ytSession) {
+      await this.ytSession.closeAllConnections().catch(() => {})
+    }
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    this.approved.clear()
+    this.guests.clear()
+    this.proxyAuth = undefined
+    if (this.ytSession) {
+      try { this.ytSession.removeListener('will-download', this.onDownload) } catch { /* ignore */ }
+      try { this.ytSession.webRequest.onBeforeRequest(null) } catch { /* ignore */ }
+      await this.ytSession.closeAllConnections().catch(() => {})
+      await Promise.allSettled([
+        this.ytSession.clearStorageData(),
+        this.ytSession.clearCache(),
+      ])
+      this.ytSession = null
+    }
+  }
+}
+
+export function installYouTubeWebPlayerIpc(
+  ipc: Pick<IpcMain, 'handle' | 'removeHandler'>,
+  getPlayerContents: () => WebContents | null,
+  controller: Pick<YouTubeWebPlayerController, 'prepare' | 'stop' | 'setMuted' | 'captureFrame'>,
+  isAuthorizedPlayer?: (senderId: number) => boolean,
+): () => void {
+  let disposed = false
+  const denied = () => ({ ok: false as const, code: 'forbidden', message: '仅允许播放主窗口控制 YouTube 网页播放器' })
+  const invalid = () => ({ ok: false as const, code: 'invalid-arguments', message: 'YouTube 网页播放器参数无效' })
+
+  const verifyCaller = (event: IpcMainInvokeEvent): boolean => {
+    if (disposed) return false
+    const player = getPlayerContents()
+    if (!player || !trustedSender(event, player)) return false
+    if (isAuthorizedPlayer && !isAuthorizedPlayer(event.sender.id)) return false
+    return true
+  }
+
+  ipc.handle(YOUTUBE_WEB_PLAYER_IPC_CHANNEL, async (event, method: unknown, args: unknown) => {
+    if (!verifyCaller(event)) return denied()
+    const payload = args && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : null
+    if (!payload || !isSourceRole(payload.role)) return invalid()
+
+    try {
+      if (method === 'prepareYouTubeWebPlayer') {
+        if (typeof payload.input !== 'string' || !payload.input.trim() || payload.input.length > 2048) return invalid()
+        const value = await controller.prepare(payload.role, payload.input)
+        return verifyCaller(event) ? { ok: true as const, value } : denied()
+      }
+      if (method === 'stopYouTubeWebPlayer') {
+        await controller.stop(payload.role)
+        return verifyCaller(event) ? { ok: true as const, value: { ok: true as const } } : denied()
+      }
+      if (method === 'setYouTubeWebMuted') {
+        if (typeof payload.muted !== 'boolean') return invalid()
+        controller.setMuted(payload.role, payload.muted)
+        return { ok: true as const, value: { ok: true as const } }
+      }
+      if (method === 'captureYouTubeWebFrame') {
+        const maxWidth = payload.maxWidth
+        if (maxWidth !== undefined && (typeof maxWidth !== 'number' || !Number.isInteger(maxWidth) || maxWidth < 160 || maxWidth > 3840)) {
+          return invalid()
+        }
+        const value = await controller.captureFrame(payload.role, maxWidth)
+        return verifyCaller(event) ? { ok: true as const, value } : denied()
+      }
+      return invalid()
+    } catch (error) {
+      return {
+        ok: false as const,
+        code: 'youtube-web-player-failed',
+        message: error instanceof Error && error.message ? error.message : 'YouTube 网页播放器操作失败',
+      }
+    }
+  })
+
+  return () => {
+    disposed = true
+    ipc.removeHandler(YOUTUBE_WEB_PLAYER_IPC_CHANNEL)
+  }
+}

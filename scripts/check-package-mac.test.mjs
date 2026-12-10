@@ -144,7 +144,7 @@ test('macOS ASAR allowlist and electron-builder rules require exactly one hashed
   const builderConfig = require('../electron-builder.config.cjs')
   assert.ok(builderConfig.files.includes('client/assets/live-action-span-*.bin'), 'electron-builder files must pack client/assets/live-action-span-*.bin')
   const valid = [
-    'package.json', 'electron', 'electron/main.cjs', 'electron/preload.cjs', 'electron/login-card-preload.cjs',
+    'package.json', 'electron', 'electron/main.cjs', 'electron/preload.cjs', 'electron/login-card-preload.cjs', 'electron/youtube-player-preload.cjs',
     'electron/network-runtime.cjs', 'electron/icon.png', 'client', 'client/index.html', 'client/assets',
     'client/assets/index-abc123.js', 'client/assets/live-action-span-B1x2c3.bin',
   ]

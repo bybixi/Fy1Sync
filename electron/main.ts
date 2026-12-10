@@ -37,6 +37,8 @@ import { CookieStore } from './cookies'
 import { EmbeddedLoginController } from './embeddedLogin'
 import { installEmbeddedLoginIpc } from './embeddedLoginIpc'
 import { installLoginCardIpc } from './loginCardIpc'
+import { YOUTUBE_WEB_PLAYER_PRELOAD_FILENAME } from './youtubeWebPlayerContracts'
+import { installYouTubeWebPlayerIpc, YouTubeWebPlayerController } from './youtubeWebPlayer'
 import { EmbeddedLoginFixtures } from './embeddedLoginFixtures'
 import { BrowserLoginImport } from './browserLoginImport'
 import { BrowserImportError } from './browserImportError'
@@ -725,6 +727,7 @@ async function start(): Promise<void> {
     platformRooms?.invalidateBilibili()
     relay.refreshPlatform('bilibili')
   }
+  let youtubeWebPlayer: YouTubeWebPlayerController | undefined
   const playbackLogins = {
     async login(platform: LoginPlatform) {
       if (platform === 'douyu') return douyuAccounts ? douyuAccounts.loginActive() : Promise.reject(new DouyuAccountError('storage-failed'))
@@ -741,6 +744,9 @@ async function start(): Promise<void> {
         huyaMessages.invalidate()
         try { return await logins.login(platform) } finally { huyaMessages.invalidate(); relay.refreshPlatform('huya') }
       }
+      if (platform === 'youtube') {
+        try { return await logins.login(platform) } finally { void youtubeWebPlayer?.syncCookies().catch(() => {}) }
+      }
       return logins.login(platform)
     },
     async logout(platform: LoginPlatform) {
@@ -754,6 +760,9 @@ async function start(): Promise<void> {
         huyaMessages.invalidate()
         try { await logins.logout(platform) } finally { huyaMessages.invalidate(); relay.refreshPlatform('huya') }
         return
+      }
+      if (platform === 'youtube') {
+        try { return await logins.logout(platform) } finally { void youtubeWebPlayer?.syncCookies().catch(() => {}) }
       }
       return logins.logout(platform)
     },
@@ -797,6 +806,7 @@ async function start(): Promise<void> {
         if (platform === 'huya') huyaMessages.invalidate()
         if (platform === 'huya' || platform === 'douyin') relay.refreshPlatform(platform)
         if (platform === 'bilibili') refreshBilibili()
+        if (platform === 'youtube') void youtubeWebPlayer?.syncCookies().catch(() => {})
       }
     },
   })
@@ -975,7 +985,10 @@ async function start(): Promise<void> {
       },
     })
   }
-  preferences.onChanged = () => backend?.streams.refreshLimits()
+  preferences.onChanged = () => {
+    backend?.streams.refreshLimits()
+    void youtubeWebPlayer?.refreshProxy().catch(() => {})
+  }
   let douyuLotteryFixture: { payload: unknown; catalog?: DouyuGiftCatalog } | undefined
   const douyuLotteryOpened: string[] = []
   const offlineLottery = offlineE2e && !app.isPackaged
@@ -1344,6 +1357,20 @@ async function start(): Promise<void> {
   releaseEmbeddedLoginIpc = installEmbeddedLoginIpc(ipcMain, primaryContents, embeddedLogin)
   const releaseBrowserImportIpc = installBrowserImportIpc(ipcMain, primaryContents, browserImports)
   releaseLoginCardIpc = installLoginCardIpc(ipcMain, embeddedLogin)
+  youtubeWebPlayer = new YouTubeWebPlayerController({
+    preloadPath: join(__dirname, YOUTUBE_WEB_PLAYER_PRELOAD_FILENAME),
+    mediaOptions: () => preferences.mediaOptions(),
+    loginStatus: () => playbackLogins.loginStatus(),
+    injectYoutubeCookies: target => logins.injectYoutubeCookies(target),
+    stopBuffer: role => acquisition.stop(role),
+    allowDevTools: !app.isPackaged && process.env.STREAM_SYNC_DEV === '1',
+  })
+  const releaseYouTubeWebPlayerIpc = installYouTubeWebPlayerIpc(
+    ipcMain,
+    () => (playerWindow && !playerWindow.isDestroyed() && !playerWindow.webContents.isDestroyed() ? playerWindow.webContents : null),
+    youtubeWebPlayer,
+    senderId => workspace.isPlayerSender(senderId),
+  )
   const createManagedWindow = (role: Extract<IpcWindowRole, 'start' | 'player'>): ManagedWindowPort => {
     const isStart = role === 'start'
     const titleRole = isStart ? 'start' : windowMode === 'split' ? 'player' : 'main'
@@ -1362,6 +1389,7 @@ async function start(): Promise<void> {
       webPreferences: {
         preload: join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true,
         nodeIntegration: false, webSecurity: true, backgroundThrottling: false, offscreen: hiddenTestWindows,
+        webviewTag: !isStart,
       },
     })
     if (windowTitleTag) {
@@ -1428,7 +1456,16 @@ async function start(): Promise<void> {
       })
     }
     installExternalNavigation(winContents, url => shell.openExternal(url), undefined, undefined, popout?.windowOpenHandler)
-    winContents.on('will-attach-webview', event => event.preventDefault())
+    if (isStart) {
+      winContents.on('will-attach-webview', event => event.preventDefault())
+    } else {
+      winContents.on('will-attach-webview', (event, webPreferences, params) => {
+        youtubeWebPlayer?.handleWillAttachWebview(event, webPreferences as Record<string, unknown>, params)
+      })
+      winContents.on('did-attach-webview', (_event, guestContents) => {
+        youtubeWebPlayer?.attachGuestWebContents(guestContents)
+      })
+    }
     const runtimeEvents = ['focus', 'blur', 'minimize', 'restore', 'show', 'hide'] as const
     const emitter: NodeJS.EventEmitter = created
     for (const eventName of runtimeEvents) emitter.on(eventName, refreshRuntime)
@@ -1571,6 +1608,7 @@ async function start(): Promise<void> {
         }),
         acquisition.stop('official'),
         acquisition.stop('commentary'),
+        youtubeWebPlayer?.reset(),
       ])
       media.clear()
     },
@@ -1835,6 +1873,8 @@ async function start(): Promise<void> {
     releaseBrowserImportIpc()
     browserImports.dispose()
     releaseLoginCardIpc?.()
+    releaseYouTubeWebPlayerIpc()
+    await youtubeWebPlayer?.dispose()
     await embeddedLogin.dispose()
     handlers?.dispose()
     service.dispose()

@@ -6498,3 +6498,112 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 .studio .tool-update-foot > button {
   flex-shrink: 0;
 }
+
+/* ---------- YouTube official web player persistent layer ---------- */
+
+/* No z-index on the layer wrapper so each persistent slot participates directly in the stage stacking order:
+   main webview sits below DanmakuStage/CameraOverlay/PreviewPip/Dock, while PiP webview sits just under .pip chrome. */
+.studio .youtube-webview-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.studio .youtube-webview-slot {
+  position: absolute;
+  left: 0;
+  top: 0;
+  background: #000;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.studio .youtube-webview-slot[data-placement='main'] {
+  z-index: 1;
+}
+
+.studio .youtube-webview-slot[data-placement='pip'] {
+  z-index: 19;
+  box-shadow: 0 12px 36px rgb(0 0 0 / 60%);
+}
+
+.studio .youtube-webview-slot[data-placement='parked'] {
+  width: 2px;
+  height: 2px;
+  opacity: 0.001;
+  z-index: -1;
+  pointer-events: none;
+}
+
+.studio .youtube-webview-slot[data-interactive='true'] {
+  z-index: 35;
+  pointer-events: auto;
+  outline: 2px solid color-mix(in srgb, var(--lock) 72%, transparent);
+  outline-offset: -2px;
+}
+
+.studio .youtube-webview-slot[data-placement='pip'][data-interactive='true'] {
+  z-index: 36;
+}
+
+.studio .youtube-webview {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #000;
+  pointer-events: none;
+}
+
+.studio .youtube-webview-slot[data-interactive='true'] .youtube-webview {
+  pointer-events: auto;
+}
+
+/* Keep .pip chrome crisp above the persistent webview slot when the secondary role uses youtube-web. */
+.studio .theater[data-pip-web-player='true'] .pip .pip-swap {
+  background: transparent;
+}
+
+.studio .theater[data-pip-web-player='true'] .pip .pip-mount .media-element {
+  opacity: 0;
+}
+
+.studio .web-interact-btn.is-on {
+  background: var(--chalk);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.studio .quality-yt-mode {
+  display: flex;
+  justify-content: stretch;
+}
+
+.studio .quality-yt-mode .seg {
+  width: 100%;
+}
+
+.studio .quality-yt-mode .seg label {
+  flex: 1 1 0;
+  justify-content: center;
+}
+
+.studio .cast-web-guard {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.studio .cast-web-guard p {
+  margin: 0;
+}
+
+.studio .pip-web-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+

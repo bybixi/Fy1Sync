@@ -15,10 +15,15 @@
 import type { MediaDescriptor, MediaSnapshot, SourceRole, Timebase } from '../core/types'
 import { SOURCE_ROLES } from '../core/types'
 import { attachMedia, type AttachMode, type MediaAttachment, type MediaError, type PlayingFragment } from './hlsController'
+import { captureVideoFrame } from './frameCapture'
+import type { MediaControlTarget } from './playbackControls'
 import { AUTO_QUALITY, type QualityOption } from './quality'
 import { clampSeek, readTimebase, SEEK_TOLERANCE_SECONDS } from './timebase'
 import type { PlaybackDiagnosticInput } from './playbackDiagnostics'
+import { YouTubeWebPlayerAttachment, type WebFrameListener } from './youtubeWebPlayer'
 import { errorDetails } from '../core/errorDetails'
+
+export type { WebFrameListener }
 
 export type RoleStatus = 'empty' | 'loading' | 'ready' | 'error'
 
@@ -93,6 +98,13 @@ export interface MediaEngineOptions {
   /** How long a seek may take before it is reported as failed. */
   seekTimeoutMs?: number
   seekToleranceSeconds?: number
+  /** Double-layer mute hook invoked alongside guest mute for `youtube-web` roles. */
+  onWebPlayerMuted?: (role: SourceRole, muted: boolean) => void | Promise<unknown>
+  /** Fallback frame capture hook when guest canvas capture fails. */
+  onWebPlayerCaptureFallback?: (
+    role: SourceRole,
+    maxWidth?: number,
+  ) => Promise<{ dataUrl: string; width: number; height: number } | string>
 }
 
 export interface MediaSeekOptions {
@@ -141,6 +153,9 @@ function withinSeekThreshold(delta: number, threshold: number): boolean {
 
 /** A live stream that has to re-buffer after a rewind can take a while to answer. */
 const DEFAULT_SEEK_TIMEOUT_MS = 8000
+const HAVE_METADATA = 1
+const HAVE_CURRENT_DATA = 2
+const HAVE_FUTURE_DATA = 3
 
 /** Events that can change anything the UI shows about a source. */
 const MEDIA_EVENTS = [
@@ -255,6 +270,10 @@ interface RoleRuntime {
   rateRecoveredAt: number
   element: HTMLVideoElement
   attachment: MediaAttachment | null
+  webAttachment: YouTubeWebPlayerAttachment | null
+  webviewElement: HTMLElement | null
+  webDetach: (() => void) | null
+  webFrameSubscribers: Map<WebFrameListener, { maxWidth: number; intervalMs: number }>
   attachmentAbort: AbortController | null
   /** Bumped on every load/unload so a slow attach cannot revive a stale source. */
   generation: number
@@ -287,12 +306,16 @@ export class MediaEngine {
   private readonly seekOutcomeByPromise = new WeakMap<Promise<boolean>, MediaSeekOutcome>()
   private readonly seekTimeoutMs: number
   private readonly seekTolerance: number
+  private onWebPlayerMuted?: MediaEngineOptions['onWebPlayerMuted']
+  private onWebPlayerCaptureFallback?: MediaEngineOptions['onWebPlayerCaptureFallback']
   private notifyQueued = false
   private disposed = false
 
   constructor(options: MediaEngineOptions = {}) {
     this.seekTimeoutMs = options.seekTimeoutMs ?? DEFAULT_SEEK_TIMEOUT_MS
     this.seekTolerance = options.seekToleranceSeconds ?? SEEK_TOLERANCE_SECONDS
+    this.onWebPlayerMuted = options.onWebPlayerMuted
+    this.onWebPlayerCaptureFallback = options.onWebPlayerCaptureFallback
     this.state = {
       official: initialRoleState('official'),
       commentary: initialRoleState('commentary'),
@@ -316,6 +339,10 @@ export class MediaEngine {
         lastPlaybackRate: 1, rateRecoveredAt: 0,
         element,
         attachment: null,
+        webAttachment: null,
+        webviewElement: null,
+        webDetach: null,
+        webFrameSubscribers: new Map(),
         attachmentAbort: null,
         generation: 0,
         liveHint: undefined,
@@ -329,30 +356,79 @@ export class MediaEngine {
     }
   }
 
-  private listen(role: SourceRole, element: HTMLVideoElement): () => void {
+  /** Attach or update host hooks for `youtube-web` double-layer mute and capture fallback. */
+  setWebPlayerHooks(
+    hooks: Pick<MediaEngineOptions, 'onWebPlayerMuted' | 'onWebPlayerCaptureFallback'>,
+  ): void {
+    if ('onWebPlayerMuted' in hooks) this.onWebPlayerMuted = hooks.onWebPlayerMuted
+    if ('onWebPlayerCaptureFallback' in hooks) this.onWebPlayerCaptureFallback = hooks.onWebPlayerCaptureFallback
+  }
+
+  private activeTarget(role: SourceRole): MediaControlTarget {
+    const runtime = this.runtime.get(role)
+    if (!runtime) throw new Error(`unknown role: ${role}`)
+    return runtime.webAttachment ? runtime.webAttachment.video : runtime.element
+  }
+
+  private invokeWebPlayerMuted(role: SourceRole, muted: boolean): void {
+    if (!this.onWebPlayerMuted) return
+    try {
+      const result = this.onWebPlayerMuted(role, muted)
+      if (result && typeof (result as Promise<unknown>).catch === 'function') {
+        void (result as Promise<unknown>).catch(() => {})
+      }
+    } catch {
+      // Never let a host mute hook break local playback controls.
+    }
+  }
+
+  private syncWebFrameSampling(role: SourceRole): void {
+    const runtime = this.runtime.get(role)
+    if (!runtime?.webAttachment) return
+    if (runtime.webFrameSubscribers.size === 0) {
+      runtime.webAttachment.setFrameSampling({ enabled: false, maxWidth: 128, intervalMs: 66 })
+      return
+    }
+    let maxWidth = 0
+    let intervalMs = Number.POSITIVE_INFINITY
+    for (const cfg of runtime.webFrameSubscribers.values()) {
+      if (cfg.maxWidth > maxWidth) maxWidth = cfg.maxWidth
+      if (cfg.intervalMs < intervalMs) intervalMs = cfg.intervalMs
+    }
+    runtime.webAttachment.setFrameSampling({
+      enabled: true,
+      maxWidth: maxWidth > 0 ? maxWidth : 128,
+      intervalMs: Number.isFinite(intervalMs) ? intervalMs : 66,
+    })
+  }
+
+  private listen(role: SourceRole, target: MediaControlTarget): () => void {
     const onEvent = (event: Event) => {
-      // Ignore a stale queued `seeked` from an older seek if a newer seek is still in flight.
-      if (event.type === 'seeked' && !element.seeking) this.resolveSeek(role)
       const runtime = this.runtime.get(role)
-      if (event.type === 'seeking' && runtime) {
+      if (!runtime || this.disposed) return
+      const active = runtime.webAttachment ? runtime.webAttachment.video : runtime.element
+      if (target !== active) return
+      // Ignore a stale queued `seeked` from an older seek if a newer seek is still in flight.
+      if (event.type === 'seeked' && !target.seeking) this.resolveSeek(role)
+      if (event.type === 'seeking') {
         runtime.nativeSeekRevision++
       }
-      if (event.type === 'ratechange' && runtime) {
-        const rate = element.playbackRate
+      if (event.type === 'ratechange') {
+        const rate = target.playbackRate
         if (Math.abs(runtime.lastPlaybackRate - 1) > 1e-3 && Math.abs(rate - 1) <= 1e-3) {
           runtime.rateRecoveredAt = performance.now()
         }
         runtime.lastPlaybackRate = rate
       }
-      if (event.type === 'playing' && runtime?.switchingLevel && element.readyState >= element.HAVE_FUTURE_DATA) {
+      if (event.type === 'playing' && runtime.switchingLevel && target.readyState >= HAVE_FUTURE_DATA) {
         runtime.switchingLevel = false
         runtime.observationRevision++
       }
       this.readElement(role)
     }
-    for (const type of MEDIA_EVENTS) element.addEventListener(type, onEvent)
+    for (const type of MEDIA_EVENTS) target.addEventListener(type, onEvent)
     return () => {
-      for (const type of MEDIA_EVENTS) element.removeEventListener(type, onEvent)
+      for (const type of MEDIA_EVENTS) target.removeEventListener(type, onEvent)
     }
   }
 
@@ -360,21 +436,21 @@ export class MediaEngine {
   private readElement(role: SourceRole): void {
     const runtime = this.runtime.get(role)
     if (!runtime || this.disposed) return
-    const { element } = runtime
+    const target = this.activeTarget(role)
     const previous = this.state[role]
     if (previous.status === 'empty') {
       // Volume and mute live on the element, which exists long before a source does, and the
       // overlay's sliders are live from first paint. Skipping them here left the slider
       // snapping back to 0 with a 🔇 icon while the level was in fact taken. Everything below
       // would only be a guess without media, so the empty state takes the audio fields alone.
-      if (previous.volume === element.volume && previous.muted === element.muted) return
-      this.commitRoleState(role, { ...previous, volume: element.volume, muted: element.muted })
+      if (previous.volume === target.volume && previous.muted === target.muted) return
+      this.commitRoleState(role, { ...previous, volume: target.volume, muted: target.muted })
       this.notify()
       return
     }
 
-    const timebase = readTimebase(element, runtime.liveHint)
-    const bufferedEnd = bufferedEndAt(element.buffered, element.currentTime)
+    const timebase = readTimebase(target, runtime.liveHint)
+    const bufferedEnd = bufferedEndAt(target.buffered, target.currentTime)
     if (timebase?.kind === 'live') {
       const tail = Math.max(runtime.playlistEnd ?? Number.NEGATIVE_INFINITY, timebase.seekableEnd, bufferedEnd)
       this.observeLiveTail(role, tail)
@@ -382,50 +458,51 @@ export class MediaEngine {
     this.commitRoleState(role, {
       ...previous,
       timebase,
-      currentTime: element.currentTime,
-      paused: element.paused,
+      currentTime: target.currentTime,
+      paused: target.paused,
       // `readyState` below HAVE_FUTURE_DATA while unpaused is a stall, not a pause.
-      buffering: !element.paused && element.readyState < element.HAVE_FUTURE_DATA,
-      seeking: element.seeking,
+      buffering: !target.paused && target.readyState < HAVE_FUTURE_DATA,
+      seeking: target.seeking,
       bufferedEnd,
-      volume: element.volume,
-      muted: element.muted,
+      volume: target.volume,
+      muted: target.muted,
       isLive: timebase?.kind === 'live',
       livePosition: timebase?.kind === 'live' ? runtime.attachment?.livePosition() ?? null : null,
       segmentDuration: timebase?.kind === 'live' ? runtime.segmentDuration : null,
       partTargetDuration: timebase?.kind === 'live' ? runtime.partTargetDuration : null,
       // Metadata arriving is what turns a loading source into a usable one.
       status:
-        previous.status === 'loading' && element.readyState >= element.HAVE_METADATA
+        previous.status === 'loading' && target.readyState >= HAVE_METADATA
           ? 'ready'
           : previous.status,
     })
     this.notify()
   }
 
-  private isPlayableReady(state: RoleState, element: HTMLVideoElement): boolean {
+  private isPlayableReady(state: RoleState, target: MediaControlTarget): boolean {
     return state.status === 'ready'
       && state.error === null
-      && !element.paused
-      && !element.seeking
-      && !element.ended
-      && element.readyState >= element.HAVE_FUTURE_DATA
+      && !target.paused
+      && !target.seeking
+      && !target.ended
+      && target.readyState >= HAVE_FUTURE_DATA
   }
 
-  private isPresentableState(state: RoleState, element: HTMLVideoElement): boolean {
+  private isPresentableState(state: RoleState, target: MediaControlTarget): boolean {
     return state.status === 'ready'
       && state.error === null
-      && (state.firstFrame || element.readyState >= element.HAVE_CURRENT_DATA)
+      && (state.firstFrame || target.readyState >= HAVE_CURRENT_DATA)
   }
 
   private syncPlayableReadiness(role: SourceRole): void {
     const runtime = this.runtime.get(role)
     if (!runtime || this.disposed) return
     const currentState = this.state[role]
-    const nowReady = this.isPlayableReady(currentState, runtime.element)
+    const target = this.activeTarget(role)
+    const nowReady = this.isPlayableReady(currentState, target)
     const dropped = runtime.wasPlayableReady && !nowReady
     runtime.wasPlayableReady = nowReady
-    const nowPresentable = this.isPresentableState(currentState, runtime.element)
+    const nowPresentable = this.isPresentableState(currentState, target)
     const becamePresentable = !runtime.wasPresentable && nowPresentable
     runtime.wasPresentable = nowPresentable
     if (dropped) {
@@ -488,6 +565,9 @@ export class MediaEngine {
     if (!runtime) return false
     const state = this.state[role]
     if (state.status !== 'ready' || state.error !== null) return false
+    if (runtime.webAttachment) {
+      return runtime.webAttachment.video.readyState >= HAVE_CURRENT_DATA
+    }
     if (runtime.hlsAudioTrack === false) return false
     const video = runtime.element as HTMLVideoElement & {
       audioTracks?: ArrayLike<{ enabled?: boolean }>
@@ -544,6 +624,82 @@ export class MediaEngine {
     const runtime = this.runtime.get(role)
     if (!runtime) throw new Error(`unknown role: ${role}`)
     return runtime.element
+  }
+
+  /** Control-plane target for playback/sync (native `<video>` or virtual `youtube-web` adapter). */
+  controlTarget(role: SourceRole): MediaControlTarget {
+    return this.activeTarget(role)
+  }
+
+  /** True when `role` is currently using YouTube Official Web Player mode. */
+  isWebPlayer(role: SourceRole): boolean {
+    const runtime = this.runtime.get(role)
+    return Boolean(runtime?.webAttachment || this.state[role]?.descriptor?.kind === 'youtube-web')
+  }
+
+  /** True when a `youtube-web` role is currently playing an ad. */
+  isWebPlayerAd(role: SourceRole): boolean {
+    return Boolean(this.runtime.get(role)?.webAttachment?.video.adPlaying)
+  }
+
+  /** Set playback rate on whichever target (native or `youtube-web`) currently owns `role`. */
+  setPlaybackRate(role: SourceRole, rate: number): void {
+    if (this.disposed || !Number.isFinite(rate) || rate <= 0) return
+    const target = this.controlTarget(role)
+    target.playbackRate = rate
+  }
+
+  /**
+   * Bind or unbind the persistent Electron `<webview>` element for a role without
+   * detaching or reloading it across main/preview swaps.
+   */
+  attachWebviewElement(role: SourceRole, webview: HTMLElement | null): void {
+    const runtime = this.runtime.get(role)
+    if (!runtime || this.disposed) return
+    runtime.webviewElement = webview
+    runtime.webAttachment?.bindWebview(webview)
+  }
+
+  /** Subscribe to on-demand 128x72 RGBA frames emitted by a `youtube-web` role. */
+  subscribeWebFrames(
+    role: SourceRole,
+    listener: WebFrameListener,
+    options?: { maxWidth?: number; intervalMs?: number },
+  ): () => void {
+    const runtime = this.runtime.get(role)
+    if (!runtime || this.disposed) return () => {}
+    runtime.webFrameSubscribers.set(listener, {
+      maxWidth: options?.maxWidth ?? 128,
+      intervalMs: options?.intervalMs ?? 66,
+    })
+    this.syncWebFrameSampling(role)
+    return () => {
+      const current = this.runtime.get(role)
+      if (!current) return
+      current.webFrameSubscribers.delete(listener)
+      this.syncWebFrameSampling(role)
+    }
+  }
+
+  /** Capture a PNG frame data URL for either native `<video>` or `youtube-web` roles. */
+  async captureFrameAsync(role: SourceRole, maxWidth = 3840): Promise<string> {
+    const runtime = this.runtime.get(role)
+    if (!runtime || this.disposed) throw new Error('当前视频帧不可用')
+    if (this.isWebPlayer(role)) {
+      const fallback = this.onWebPlayerCaptureFallback
+        ? (width?: number) => this.onWebPlayerCaptureFallback!(role, width)
+        : undefined
+      if (runtime.webAttachment) {
+        return runtime.webAttachment.captureFullFrame(maxWidth, fallback)
+      }
+      if (fallback) {
+        const res = await fallback(maxWidth)
+        const dataUrl = typeof res === 'string' ? res : res?.dataUrl
+        if (typeof dataUrl === 'string' && dataUrl.startsWith('data:image/')) return dataUrl
+      }
+      throw new Error('当前视频帧不可用')
+    }
+    return captureVideoFrame(runtime.element, maxWidth)
   }
 
   /**
@@ -634,6 +790,84 @@ export class MediaEngine {
 
     /** A source swapped during `await attachMedia` must not be written back. */
     const current = () => runtime.generation === generation && !this.disposed
+
+    if (descriptor.kind === 'youtube-web') {
+      const initialVolume = this.state[role].volume
+      const initialMuted = this.state[role].muted
+      const webAttachment = new YouTubeWebPlayerAttachment({
+        url: descriptor.url,
+        initialVolume,
+        initialMuted,
+        handlers: {
+          onReady: () => {
+            if (!current()) return
+            this.readElement(role)
+          },
+          onFirstFrame: () => {
+            if (!current() || this.state[role].firstFrame) return
+            this.commitRoleState(role, { ...this.state[role], firstFrame: true })
+            this.notify()
+          },
+          onLiveHint: (isLive) => {
+            if (!current()) return
+            runtime.liveHint = isLive
+            this.readElement(role)
+          },
+          onQualityOptions: (options) => {
+            if (!current()) return
+            this.commitRoleState(role, { ...this.state[role], quality: options })
+            this.notify()
+          },
+          onLevelSwitch: (level, autoLevel) => {
+            if (!current()) return
+            this.commitRoleState(role, { ...this.state[role], level, autoLevel })
+            this.notify()
+          },
+          onAdStateChange: () => {
+            if (!current()) return
+            this.notify()
+          },
+          onMetadata: (meta) => {
+            if (!current()) return
+            const nextCodec = meta.videoCodec === 'av1' || meta.videoCodec === 'vp9' ? meta.videoCodec : undefined
+            if (meta.videoCodec !== undefined && this.state[role].descriptor?.videoCodec !== nextCodec) {
+              this.patchDescriptor(role, { videoCodec: nextCodec })
+            }
+          },
+          onError: (error) => {
+            if (!current()) return
+            this.commitRoleState(role, {
+              ...this.state[role],
+              error,
+              status: error.fatal ? 'error' : this.state[role].status,
+            })
+            this.notify()
+          },
+          onFrame: (frame) => {
+            if (!current()) return
+            for (const listener of runtime.webFrameSubscribers.keys()) {
+              listener(frame)
+            }
+          },
+          onMutedChange: (muted) => {
+            if (!current()) return
+            this.invokeWebPlayerMuted(role, muted)
+          },
+        },
+      })
+      runtime.webAttachment = webAttachment
+      runtime.attachment = webAttachment
+      runtime.webDetach = this.listen(role, webAttachment.video)
+      this.commitRoleState(role, { ...this.state[role], attachMode: webAttachment.mode })
+      if (runtime.webviewElement) {
+        webAttachment.bindWebview(runtime.webviewElement)
+      }
+      this.syncWebFrameSampling(role)
+      this.invokeWebPlayerMuted(role, initialMuted)
+      this.readElement(role)
+      return
+    }
+
     this.watchFirstFrame(role, current)
 
     try {
@@ -831,7 +1065,18 @@ export class MediaEngine {
     runtime.playingFragment = null
     runtime.attachmentAbort?.abort()
     runtime.attachmentAbort = null
-    runtime.attachment?.destroy()
+    if (runtime.webDetach) {
+      runtime.webDetach()
+      runtime.webDetach = null
+    }
+    if (runtime.webAttachment) {
+      runtime.element.volume = runtime.webAttachment.video.volume
+      runtime.element.muted = runtime.webAttachment.video.muted
+      runtime.webAttachment.destroy()
+      runtime.webAttachment = null
+    } else {
+      runtime.attachment?.destroy()
+    }
     runtime.attachment = null
     runtime.element.pause()
     runtime.element.playbackRate = 1
@@ -867,13 +1112,14 @@ export class MediaEngine {
     if (!runtime) return null
     const state = this.state[role]
     if (!state.descriptor) return null
-    const timebase = readTimebase(runtime.element, runtime.liveHint)
+    const target = this.activeTarget(role)
+    const timebase = readTimebase(target, runtime.liveHint)
     if (!timebase) return null
     return {
       role,
-      currentTime: runtime.element.currentTime,
+      currentTime: target.currentTime,
       timebase,
-      ready: state.status === 'ready' && runtime.element.readyState >= runtime.element.HAVE_METADATA,
+      ready: state.status === 'ready' && target.readyState >= HAVE_METADATA,
     }
   }
 
@@ -913,10 +1159,16 @@ export class MediaEngine {
   } {
     this.syncPlayableReadiness(role)
     const runtime = this.runtime.get(role)!
-    const video = runtime.element
+    const video = this.activeTarget(role)
     const ranges = video.buffered
     const seekable = video.seekable
-    const quality = video.getVideoPlaybackQuality?.()
+    const quality = runtime.webAttachment ? null : video.getVideoPlaybackQuality?.()
+    const droppedFrames = runtime.webAttachment
+      ? runtime.webAttachment.video.droppedVideoFrames
+      : (quality?.droppedVideoFrames ?? null)
+    const totalVideoFrames = runtime.webAttachment
+      ? runtime.webAttachment.video.totalVideoFrames
+      : (quality?.totalVideoFrames ?? null)
     return {
       currentTime: video.currentTime, paused: video.paused, seeking: video.seeking, ended: video.ended,
       readyState: video.readyState,
@@ -927,8 +1179,8 @@ export class MediaEngine {
       fragment: runtime.fragment ? { ...runtime.fragment, elapsedMs: runtime.fragment.elapsedMs
         + (runtime.fragment.phase === 'buffered' ? 0 : Math.max(0, performance.now() - runtime.fragmentAt)) } : null,
       error: runtime.diagnosticError ? { ...runtime.diagnosticError, ageMs: Math.max(0, performance.now() - runtime.diagnosticErrorAt) } : null,
-      droppedFrames: quality?.droppedVideoFrames ?? null,
-      totalVideoFrames: quality?.totalVideoFrames ?? null,
+      droppedFrames,
+      totalVideoFrames,
       generation: runtime.generation,
       discontinuities: runtime.discontinuities,
       continuityRevision: runtime.continuityRevision,
@@ -974,8 +1226,8 @@ export class MediaEngine {
       reason: 'refused',
     })
     if (!runtime || this.disposed || !Number.isFinite(target)) return Promise.resolve(refused())
-    const { element } = runtime
-    if (element.readyState < element.HAVE_METADATA) return Promise.resolve(refused(runtime.generation))
+    const element = this.activeTarget(role)
+    if (element.readyState < HAVE_METADATA) return Promise.resolve(refused(runtime.generation))
     const timebase = readTimebase(element, runtime.liveHint)
     if (!timebase) return Promise.resolve(refused(runtime.generation))
 
@@ -1098,7 +1350,7 @@ export class MediaEngine {
       })
       return
     }
-    const ok = withinSeekThreshold(Math.abs(runtime.element.currentTime - pending.target), pending.tolerance)
+    const ok = withinSeekThreshold(Math.abs(this.activeTarget(role).currentTime - pending.target), pending.tolerance)
     const nativeSeekDelta = runtime.nativeSeekRevision - pending.nativeSeekBefore
     const hlsErrorDuringSeek = runtime.hlsSeekErrorRevision !== pending.hlsSeekErrorBefore
     const clean =
@@ -1123,10 +1375,10 @@ export class MediaEngine {
   async setPlaying(playing: boolean): Promise<void> {
     const targets = SOURCE_ROLES.filter((role) => this.state[role].descriptor !== null)
     if (!playing) {
-      for (const role of targets) this.element(role).pause()
+      for (const role of targets) this.controlTarget(role).pause()
       return
     }
-    const results = await Promise.allSettled(targets.map((role) => this.element(role).play()))
+    const results = await Promise.allSettled(targets.map((role) => this.controlTarget(role).play()))
     results.forEach((result, index) => {
       const role = targets[index]
       if (result.status !== 'rejected' || !role) return
@@ -1145,23 +1397,47 @@ export class MediaEngine {
   }
 
   setVolume(role: SourceRole, volume: number, options?: { preserveMuted?: boolean }): void {
-    const element = this.element(role)
-    element.volume = Math.min(1, Math.max(0, volume))
+    const runtime = this.runtime.get(role)
+    if (!runtime) return
+    const clamped = Math.min(1, Math.max(0, volume))
+    runtime.element.volume = clamped
+    if (runtime.webAttachment) {
+      runtime.webAttachment.video.volume = clamped
+    }
+    const target = this.activeTarget(role)
     // Raising the volume of a muted source looks broken, so unmute with it unless
     // the caller explicitly manages mute state (e.g. session transient mute overrides).
-    if (!options?.preserveMuted && element.volume > 0 && element.muted) element.muted = false
+    if (!options?.preserveMuted && target.volume > 0 && target.muted) {
+      this.setMuted(role, false)
+      return
+    }
     this.readElement(role)
   }
 
   setMuted(role: SourceRole, muted: boolean): void {
-    this.element(role).muted = muted
+    const runtime = this.runtime.get(role)
+    if (!runtime) return
+    runtime.element.muted = muted
+    if (runtime.webAttachment) {
+      runtime.webAttachment.video.muted = muted
+    } else if (this.isWebPlayer(role)) {
+      this.invokeWebPlayerMuted(role, muted)
+    }
     this.readElement(role)
   }
 
   /** Exactly one source carries audio; the other is always muted. */
   setAudioRole(role: SourceRole): void {
     for (const candidate of SOURCE_ROLES) {
-      this.element(candidate).muted = candidate !== role
+      const muted = candidate !== role
+      const runtime = this.runtime.get(candidate)
+      if (!runtime) continue
+      runtime.element.muted = muted
+      if (runtime.webAttachment) {
+        runtime.webAttachment.video.muted = muted
+      } else if (this.isWebPlayer(candidate)) {
+        this.invokeWebPlayerMuted(candidate, muted)
+      }
     }
     for (const candidate of SOURCE_ROLES) this.readElement(candidate)
   }
@@ -1254,7 +1530,16 @@ export class MediaEngine {
       runtime.element.playbackRate = 1
       runtime.attachmentAbort?.abort()
       runtime.attachmentAbort = null
-      runtime.attachment?.destroy()
+      runtime.webDetach?.()
+      runtime.webDetach = null
+      if (runtime.webAttachment) {
+        runtime.webAttachment.destroy()
+        runtime.webAttachment = null
+      } else {
+        runtime.attachment?.destroy()
+      }
+      runtime.webviewElement = null
+      runtime.webFrameSubscribers.clear()
       runtime.detach?.()
       runtime.element.remove()
     }

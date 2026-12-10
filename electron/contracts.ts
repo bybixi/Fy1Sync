@@ -17,11 +17,12 @@ import type { DouyuRenewalTargetPage, DouyuRenewalPlan, DouyuRenewalResult, Douy
 import type { FeatureMethods, FeatureEvent } from './featureContracts'
 import type { EmbeddedLoginMethods, EmbeddedLoginState } from './embeddedLoginContracts'
 import type { BrowserImportMethods } from './browserImportContracts'
+import type { YouTubeWebPlayerMethods } from './youtubeWebPlayerContracts'
 import type { HardwareAccelerationRecoveryResult, HardwareAccelerationState } from './startupGuard'
 
 export interface WindowState { maximized: boolean; fullscreen: boolean; focused: boolean; titleTag?: string }
 
-export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, BrowserImportMethods {
+export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, BrowserImportMethods, YouTubeWebPlayerMethods {
   getDouyinSendState: { args: undefined | { refresh: true }; result: import('../src/core/douyinMessage').DouyinSendState }
   sendDouyinMessage: { args: import('../src/core/douyinMessage').DouyinMessageInput; result: import('../src/core/douyinMessage').DouyinMessageOutcome }
   getHuyaSendState: { args: undefined | { refresh: true }; result: import('../src/core/huyaMessage').HuyaSendState }

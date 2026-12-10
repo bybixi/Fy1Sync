@@ -164,22 +164,65 @@ export function CaptureControls({ source }: {
     }
   }, [state])
 
+  const isMainWebPlayer = (): boolean => {
+    const currentSession = sessionRef.current
+    if (!currentSession) return false
+    const role = currentSession.snapshot.mainRole
+    return currentSession.isWebPlayer(role)
+  }
+
+  const hasCapturableSource = (): boolean => {
+    const currentSession = sessionRef.current
+    if (currentSession && currentSession.isWebPlayer(currentSession.snapshot.mainRole)) {
+      return currentSession.snapshot.media[currentSession.snapshot.mainRole].status !== 'empty'
+    }
+    return sourceRef.current() !== null
+  }
+
+  const captureFrame = async (maxWidth?: number): Promise<string> => {
+    const currentSession = sessionRef.current
+    if (currentSession && currentSession.isWebPlayer(currentSession.snapshot.mainRole)) {
+      return await currentSession.engine.captureFrameAsync(currentSession.snapshot.mainRole, maxWidth)
+    }
+    const video = sourceRef.current()
+    if (!video) throw new Error('当前没有可截取的画面')
+    return captureVideoFrame(video, maxWidth)
+  }
+
   // The main picture can be closed or swapped while encoding or between two frames.
   const active = live !== null
   useEffect(() => {
     if (!active) return
     const timer = setInterval(() => {
       const current = job.current
-      if (current && !sourceRef.current()) { abandon(current); say('画面已关闭，录制已取消', 'plain') }
+      if (current && !hasCapturableSource()) { abandon(current); say('画面已关闭，录制已取消', 'plain') }
     }, 1000)
     return () => clearInterval(timer)
   }, [active])
 
   const screenshot = async (): Promise<void> => {
     if (shooting) return
+    const webMode = isMainWebPlayer()
+    if (!hasCapturableSource()) { say('当前没有可截取的画面', 'error', { preferGlobal: true }); return }
+    let png: string
+    if (webMode) {
+      setShooting(true)
+      try {
+        png = await captureFrame()
+        if (!mounted.current) return
+        const result = await apiClient.feature('savePlaybackScreenshot', { png })
+        if (!result.ok) say(result, 'error', { preferGlobal: true })
+        else if (result.value.status === 'saved') say('截图已保存', 'ok', { preferGlobal: true })
+        else say('已取消保存', 'plain', { preferGlobal: true })
+      } catch (caught) {
+        say(displayError(caught, errorText(caught)), 'error', { preferGlobal: true })
+      } finally {
+        if (mounted.current) setShooting(false)
+      }
+      return
+    }
     const video = sourceRef.current()
     if (!video) { say('当前没有可截取的画面', 'error', { preferGlobal: true }); return }
-    let png: string
     try { png = captureVideoFrame(video) } catch (error) { say(displayError(error, errorText(error)), 'error', { preferGlobal: true }); return }
     setShooting(true)
     try {
@@ -209,7 +252,7 @@ export function CaptureControls({ source }: {
     if (job.current || starting) return
     const options = readForm()
     if (!options) return
-    if (!sourceRef.current()) { setFormError('当前没有可录制的画面'); return }
+    if (!hasCapturableSource()) { setFormError('当前没有可录制的画面'); return }
     setStarting(true)
     const begun = await apiClient.feature('beginGifRecording', options).catch(caught => {
       if (mounted.current) setFormError(displayError(caught, '开始录制失败，请重试'))
@@ -231,10 +274,15 @@ export function CaptureControls({ source }: {
     let due = performance.now()
     let index = 0
     while (index < maxFrames && !current.cancelled && !current.stopping) {
-      const video = sourceRef.current()
-      if (!video) { abandon(current); say('画面已关闭，录制已取消', 'plain'); return }
+      if (!hasCapturableSource()) { abandon(current); say('画面已关闭，录制已取消', 'plain'); return }
       let png: string
-      try { png = captureVideoFrame(video, options.width) } catch (error) { abandon(current); say(displayError(error, errorText(error)), 'error'); return }
+      try {
+        png = await captureFrame(options.width)
+      } catch (error) {
+        if (!current.cancelled) { abandon(current); say(displayError(error, errorText(error)), 'error') }
+        return
+      }
+      if (current.cancelled) return
       const appended = await apiClient.feature('appendGifFrame', { id: current.id, index, png }).catch(caught => {
         if (!current.cancelled) { abandon(current); say(displayError(caught, '录制帧保存失败，请重试'), 'error') }
         return null

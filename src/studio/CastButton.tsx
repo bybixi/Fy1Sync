@@ -3,7 +3,7 @@ import type { CastAnchorsInput, CastState, CastStreamFormat } from '../../electr
 import type { CastFirewallStatus } from '../../electron/cast/windowsFirewall'
 import { apiClient } from '../app/apiClient'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
-import type { SourceRole } from '../core/types'
+import { SOURCE_ROLES, type SourceRole } from '../core/types'
 import { displayError } from '../core/errorDetails'
 import { ErrorText, useErrorState } from '../ui/ErrorDetails'
 import { Icon, Popover, Segmented, Switch, usePopover } from './kit'
@@ -79,6 +79,7 @@ export function CastButton(): React.ReactNode {
   const [firewallBusy, setFirewallBusy] = useState(false)
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [switchingNative, setSwitchingNative] = useState(false)
   const [problem, setProblem, problemDetail] = useErrorState()
   const localMuteAppliedRef = useRef(false)
   const muteLocalOnCastRef = useRef(muteLocalOnCast)
@@ -104,6 +105,12 @@ export function CastButton(): React.ReactNode {
   const officialLoaded = media.official.status !== 'empty'
   const commentaryLoaded = media.commentary.status !== 'empty'
   const anyLoaded = officialLoaded || commentaryLoaded
+  const officialIsWeb = officialLoaded && (media.official.descriptor?.kind === 'youtube-web' || session.isWebPlayer('official'))
+  const commentaryIsWeb = commentaryLoaded && (media.commentary.descriptor?.kind === 'youtube-web' || session.isWebPlayer('commentary'))
+  const webRoles = SOURCE_ROLES.filter((role) => (role === 'official' ? officialIsWeb : commentaryIsWeb))
+  const hasWebPlayer = webRoles.length > 0
+  const selectedRoleIsWeb = (videoRole === 'official' ? officialIsWeb : commentaryIsWeb)
+    || (audioRole === 'official' ? officialIsWeb : commentaryIsWeb)
 
   // Restore session-temporary local mute without ever overwriting persisted localStorage settings.
   const restoreLocalMute = useCallback(() => {
@@ -456,6 +463,22 @@ export function CastButton(): React.ReactNode {
     }
   }
 
+  const switchWebRolesToNative = async () => {
+    if (switchingNative || webRoles.length === 0) return
+    setSwitchingNative(true)
+    setProblem(null)
+    try {
+      const results = await Promise.all(webRoles.map((role) => session.switchYouTubePlaybackMode(role, 'native')))
+      if (mountedRef.current && results.some((ok) => !ok)) {
+        setProblem('切换为原生缓冲模式失败，请检查网络或 YouTube 登录状态后重试')
+      }
+    } catch (caught) {
+      if (mountedRef.current) setProblem(displayError(caught, '切换为原生缓冲模式失败'))
+    } finally {
+      if (mountedRef.current) setSwitchingNative(false)
+    }
+  }
+
   const copyText = async (label: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text)
@@ -593,6 +616,22 @@ export function CastButton(): React.ReactNode {
           }}
         />
 
+        {hasWebPlayer && (
+          <div className="cast-warn cast-web-guard" role="status">
+            <p>
+              当前{webRoles.map((role) => ROLE_LABELS[role]).join('、')}正在使用 YouTube 官网播放器，局域网投屏需要原生缓冲模式以重新封装音视频流。
+            </p>
+            <button
+              type="button"
+              className="btn-solid small"
+              disabled={switchingNative || busy}
+              onClick={() => void switchWebRolesToNative()}
+            >
+              {switchingNative ? '正在切换为原生缓冲…' : '一键切换为原生缓冲模式'}
+            </button>
+          </div>
+        )}
+
         <div className="cast-actions">
           {castActive ? (
             <button type="button" className="menu-item is-danger" disabled={busy} onClick={() => void stopCast()}>
@@ -602,7 +641,7 @@ export function CastButton(): React.ReactNode {
             <button
               type="button"
               className="menu-item cast-primary"
-              disabled={busy || interfaces.length === 0}
+              disabled={busy || switchingNative || selectedRoleIsWeb || interfaces.length === 0}
               onClick={() => void startOrPush(null)}
             >
               开启局域网地址（扫码 / 播放器）
@@ -632,7 +671,7 @@ export function CastButton(): React.ReactNode {
                   <button
                     type="button"
                     className="cast-push-btn"
-                    disabled={busy}
+                    disabled={busy || switchingNative || (!castActive && selectedRoleIsWeb)}
                     onClick={() => void startOrPush(device.id)}
                   >
                     {cast?.activeDevice?.id === device.id ? '重推' : '推送'}

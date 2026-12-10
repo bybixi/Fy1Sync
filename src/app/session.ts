@@ -28,6 +28,7 @@ import {
   type OffsetPlan,
 } from '../core/syncPlan'
 import { MediaEngine, type EngineState, type MediaSeekOptions, type MediaSeekOutcome } from '../media/mediaEngine'
+import type { MediaControlTarget } from '../media/playbackControls'
 import type { ActiveProfile } from '../core/activeProfile'
 import { AutoSyncController, type AutoSyncPhase, type AutoSyncRunResult } from '../sync/autoSync'
 import { MAX_WIDE_ARBITRATED_RATE, PlaybackRateArbiter } from '../sync/playbackRateArbiter'
@@ -357,6 +358,7 @@ function applySettingsPatch(base: AppSettings, patch: AppSettingsPatch): AppSett
   }
 }
 import {
+  detectUnsupportedYoutubeCodecs,
   isHevcRendition,
   isYoutubeLowBitrateCodec,
   MAX_HEVC_RECOVERY_ATTEMPTS,
@@ -910,7 +912,20 @@ export class Session {
   private disposed = false
 
   constructor(options: SessionOptions = {}) {
-    this.engine = options.engine ?? new MediaEngine()
+    const webPlayerHooks = {
+      onWebPlayerMuted: (role: SourceRole, muted: boolean) => {
+        void apiClient.setYouTubeWebMuted(role, muted)
+      },
+      onWebPlayerCaptureFallback: async (role: SourceRole, maxWidth?: number) => {
+        const result = await apiClient.captureYouTubeWebFrame(role, maxWidth)
+        if (!result.ok) throw new Error(result.message)
+        return result.value
+      },
+    }
+    this.engine = options.engine ?? new MediaEngine(webPlayerHooks)
+    if (options.engine && typeof this.engine.setWebPlayerHooks === 'function') {
+      this.engine.setWebPlayerHooks(webPlayerHooks)
+    }
     this.storage = options.storage
     this.now = options.now ?? (() => Date.now())
     this.monotonicNow = options.monotonicNow ?? (() => performance.now())
@@ -919,7 +934,7 @@ export class Session {
     this.measureFramesOverride = options.measureFrames
     this.checkSceneOverride = options.checkScene
     this.rateArbiter = new PlaybackRateArbiter((role, rate) => {
-      this.engine.element(role).playbackRate = rate
+      this.engine.setPlaybackRate(role, rate)
     })
     this.autoSync = new AutoSyncController(
       {
@@ -993,7 +1008,7 @@ export class Session {
     })
     this.releaseRecovered = this.engine.onRecovered(role => {
       if (this.disposed) return
-      const video = this.engine.element(role)
+      const video = this.engine.controlTarget(role)
       if (this.playingValue && video.paused && !video.ended) {
         void video.play().catch(() => {})
       } else if (!this.playingValue && this.playbackIntentRevision > 0 && !video.paused) {
@@ -1036,9 +1051,10 @@ export class Session {
     this.releaseBuffer = apiClient.subscribeBuffer((state) => {
       if (state.role !== 'official' && state.role !== 'commentary') return
       const currentDescriptor = this.engine.getState()[state.role].descriptor
-      // Discard late buffer events after switching to a local file when no new resolve is in flight,
+      // Discard late buffer events after switching to a local file or YouTube web player when no new resolve is in flight,
       // and ignore redundant stopped events when no buffer is tracked for a non-buffer source.
-      if (!this.changingSources.has(state.role) && currentDescriptor?.kind === 'file') return
+      if (!this.changingSources.has(state.role)
+        && (currentDescriptor?.kind === 'file' || currentDescriptor?.kind === 'youtube-web')) return
       if ((!currentDescriptor || !currentDescriptor.url.includes('/buffer/'))
         && this.bufferStates[state.role] === null && state.state === 'stopped') return
       const meta = state.stream
@@ -1464,7 +1480,7 @@ export class Session {
     if (!refSnap?.ready || !Number.isFinite(refSnap.currentTime)) return null
     const { generation: attachmentGeneration, discontinuities, continuityRevision, seekRevision } = this.engine.playbackRevisions(refRole)
     const sourceGeneration = this.sourceGeneration[refRole]
-    const video = this.engine.element(refRole)
+    const video = this.engine.controlTarget(refRole)
     const media = this.engine.getState()
     const bothReady = media.official.status === 'ready' && media.commentary.status === 'ready'
       && Boolean(this.engine.snapshot('official')?.ready) && Boolean(this.engine.snapshot('commentary')?.ready)
@@ -1525,9 +1541,16 @@ export class Session {
       return
     }
     // Keep the worker through short stalls and while the other role is being loaded.
-    if (this.frameSampler || (!dualReady && !peerRef)) return
+    if (this.frameSampler) {
+      this.frameSampler.refreshWebFrameSubscriptions()
+      return
+    }
+    if (!dualReady && !peerRef) return
     this.frameSampler = new FrameHashSampler({
       video: role => this.engine.element(role),
+      controlTarget: role => this.engine.controlTarget(role),
+      isWebPlayer: role => this.engine.isWebPlayer(role),
+      subscribeWebFrames: (role, listener, opts) => this.engine.subscribeWebFrames(role, listener, opts),
       revision: role => {
         const {
           observationRevision,
@@ -1582,6 +1605,7 @@ export class Session {
   }
 
   private isRoleInCommercialBreak(role: SourceRole): boolean {
+    if (this.engine.isWebPlayerAd(role)) return true
     const state = this.engine.getState()[role]
     const buffer = this.bufferStates[role]
     if (state.descriptor?.platform !== 'twitch' || !buffer?.commercialBreak) return false
@@ -1736,10 +1760,10 @@ export class Session {
       this.applyAudioSettings()
       const shouldPlay = intent === this.playbackIntentRevision ? shouldPlayBefore : this.playingValue
       if (shouldPlay && this.engine.getState()[role].status !== 'error') {
-        await this.engine.element(role).play().catch(() => {})
+        await this.engine.controlTarget(role).play().catch(() => {})
         if (!this.disposed && generation === this.sourceGeneration[role]
           && this.playbackIntentRevision !== intent && !this.playingValue) {
-          try { this.engine.element(role).pause() } catch { /* ignore */ }
+          try { this.engine.controlTarget(role).pause() } catch { /* ignore */ }
         }
       }
       this.notify()
@@ -1756,13 +1780,14 @@ export class Session {
         const mounted = this.engine.getState()[role].descriptor
         if (mounted
           && mounted.platform === 'youtube'
+          && mounted.kind !== 'youtube-web'
           && mounted.url.includes('/buffer/')
           && isYoutubeLowBitrateCodec(mounted.videoCodec)
           && mounted.url === descriptor.url
           && mounted.bufferGeneration === descriptor.bufferGeneration) {
           const immediateFailure = this.engine.getState()[role].status === 'error'
           void this.verifyYoutubeCodec(role, generation, this.qualityOp[role], mounted, { immediateFailure })
-        } else if (mounted && (!isYoutubeLowBitrateCodec(mounted.videoCodec) || mounted.platform !== 'youtube')) {
+        } else if (mounted && (!isYoutubeLowBitrateCodec(mounted.videoCodec) || mounted.platform !== 'youtube' || mounted.kind === 'youtube-web')) {
           this.youtubeCodecRecovery[role] = null
         }
       }
@@ -1949,7 +1974,7 @@ export class Session {
 
     const qualities = descriptor.sourceQualities ?? []
     const currentOption = qualities.find(option => option.id === descriptor.sourceQuality)
-    const currentHeight = currentOption?.height ?? this.engine.element(role).videoHeight
+    const currentHeight = currentOption?.height ?? this.engine.controlTarget(role).videoHeight
     if (currentHeight > 1080) {
       // Quality floor is strictly 1080p; never auto-downgrade to 720p or lower.
       const target1080 = qualities
@@ -2147,8 +2172,8 @@ export class Session {
     if (media.status !== 'ready' || media.error !== null || media.buffering) return false
     if (this.revivingBuffer.has(role) || this.changingSources.has(role) || this.qualityBusy[role]) return false
     if (this.progress.stalled[role] || this.diagnosticProgress[role].stalled[role]) return false
-    const video = this.engine.element(role)
-    if (video.paused || video.ended || video.seeking || video.readyState < video.HAVE_FUTURE_DATA) return false
+    const video = this.engine.controlTarget(role)
+    if (video.paused || video.ended || video.seeking || video.readyState < 3) return false
     return this.engine.hasActiveAudioTrack(role)
   }
 
@@ -2286,7 +2311,7 @@ export class Session {
       : (role === 'official' && this.autoSwitchMutedOfficial ? true : this.settingsValue.muted[role])
     const volume = this.settingsValue.volume[role]
     const stateSilent = effectiveMuted || volume <= 0
-    const element = this.engine.element(role)
+    const element = this.engine.controlTarget(role)
     const elementSilent = element.muted || element.volume <= 0
     return stateSilent && elementSilent
   }
@@ -2317,7 +2342,7 @@ export class Session {
     const effectiveMuted = this.transientMuted[role] !== undefined
       ? this.transientMuted[role]!
       : (role === 'official' && this.autoSwitchMutedOfficial ? true : this.settingsValue.muted[role])
-    const element = this.engine.element(role)
+    const element = this.engine.controlTarget(role)
     const state = this.engine.getState()[role]
     const targetSilent = !this.castActive && (effectiveMuted || volume <= 0)
     if (!targetSilent) {
@@ -2329,6 +2354,8 @@ export class Session {
     }
     if (element.muted !== effectiveMuted || state.muted !== effectiveMuted) {
       this.engine.setMuted(role, effectiveMuted)
+    } else if (this.engine.isWebPlayer(role)) {
+      void apiClient.setYouTubeWebMuted(role, effectiveMuted)
     }
     if (targetSilent) {
       // Mute/zero volume first so wide nudge bounds only unlock after audio output is silenced.
@@ -2386,6 +2413,116 @@ export class Session {
   }
   sourceRevision(role: SourceRole): number { return this.sourceGeneration[role] }
 
+  isWebPlayer(role: SourceRole): boolean {
+    return this.engine.isWebPlayer(role)
+  }
+
+  async switchYouTubePlaybackMode(role: SourceRole, mode: 'browser' | 'native'): Promise<boolean> {
+    if (this.disposed) return false
+    const descriptor = this.sourceDescriptor(role)
+    if (!descriptor || descriptor.platform !== 'youtube') return false
+    if (mode === 'browser' && descriptor.kind === 'youtube-web') return true
+    if (mode === 'native' && descriptor.kind !== 'youtube-web') return true
+
+    const intent = this.playbackIntentRevision
+    const wasPlaying = !this.engine.controlTarget(role).paused || this.playingValue
+    const generation = this.beginSourceChange(role)
+    let handedOff = false
+    try {
+      if (mode === 'browser') {
+        const prepared = await apiClient.prepareYouTubeWebPlayer(role, descriptor.input)
+        if (this.disposed || generation !== this.sourceGeneration[role]) return false
+        if (!prepared.ok) {
+          this.notice('warn', prepared.message || '切换 YouTube 网页播放器失败', prepared)
+          return false
+        }
+        const nextDescriptor: MediaDescriptor = {
+          kind: 'youtube-web',
+          url: prepared.value.url,
+          input: descriptor.input,
+          label: descriptor.label || (prepared.value.channel ? `YouTube ${prepared.value.channel}` : 'YouTube 直播'),
+          ...(descriptor.streamerName ? { streamerName: descriptor.streamerName } : {}),
+          ...(descriptor.displayRoom ? { displayRoom: descriptor.displayRoom } : {}),
+          loop: false,
+          viaProxy: false,
+          platform: 'youtube',
+          ...(prepared.value.channel
+            ? { sourceChannel: prepared.value.channel }
+            : descriptor.sourceChannel ? { sourceChannel: descriptor.sourceChannel } : {}),
+          ...(descriptor.sourceRoom ? { sourceRoom: descriptor.sourceRoom } : {}),
+          ...(descriptor.danmakuRoom ? { danmakuRoom: descriptor.danmakuRoom } : {}),
+          youtubeWebPartition: prepared.value.partition,
+        }
+        handedOff = true
+        await this.loadSource(role, nextDescriptor)
+      } else {
+        await apiClient.stopYouTubeWebPlayer(role)
+        if (this.disposed || generation !== this.sourceGeneration[role]) return false
+        const youtubeQuality = youtubeResolveQuality(this.settingsValue)
+        const preferHighestQuality = this.settingsValue.autoHighestQuality
+        const excludeVideoCodecs = detectUnsupportedYoutubeCodecs()
+        const resolved = await apiClient.resolve(
+          descriptor.input,
+          'youtube',
+          role,
+          youtubeQuality.quality,
+          youtubeQuality.preferAdaptive,
+          undefined,
+          excludeVideoCodecs.length > 0 ? excludeVideoCodecs : undefined,
+          preferHighestQuality,
+        )
+        if (this.disposed || generation !== this.sourceGeneration[role]) return false
+        if (!resolved.ok) {
+          this.notice('warn', resolved.message || '切换 YouTube 原生缓冲失败', resolved)
+          return false
+        }
+        if (!resolved.value.ok) {
+          this.notice('warn', resolved.value.failure.message || '切换 YouTube 原生缓冲失败', resolved.value.failure)
+          return false
+        }
+        const stream = resolved.value.stream
+        const nextDescriptor: MediaDescriptor = {
+          kind: stream.kind,
+          url: stream.url,
+          input: descriptor.input,
+          label: stream.label || descriptor.label,
+          ...(stream.streamerName
+            ? { streamerName: stream.streamerName }
+            : descriptor.streamerName ? { streamerName: descriptor.streamerName } : {}),
+          ...(stream.displayRoom
+            ? { displayRoom: stream.displayRoom }
+            : descriptor.displayRoom ? { displayRoom: descriptor.displayRoom } : {}),
+          loop: false,
+          viaProxy: stream.requiresProxy,
+          platform: 'youtube',
+          sourceQualities: stream.qualities,
+          sourceQuality: stream.quality,
+          videoCodec: stream.videoCodec,
+          audioCodec: stream.audioCodec,
+          bufferGeneration: stream.bufferGeneration,
+          producerId: stream.producerId,
+          ...(stream.lowLatency ? { lowLatency: true } : {}),
+          ...(stream.notes?.length ? { sourceNotes: [...stream.notes] } : {}),
+          sourceRoom: stream.sourceRoom ?? stream.danmakuRoom ?? descriptor.sourceRoom,
+          sourceChannel: stream.channel ?? descriptor.sourceChannel,
+          danmakuRoom: stream.danmakuRoom ?? descriptor.danmakuRoom,
+        }
+        handedOff = true
+        await this.loadSource(role, nextDescriptor)
+      }
+      if (this.disposed) return false
+      if (this.engine.getState()[role].status === 'error') return false
+      if (wasPlaying && intent === this.playbackIntentRevision) {
+        void this.engine.controlTarget(role).play().catch(() => {})
+      }
+      return true
+    } finally {
+      if (!handedOff) {
+        this.endSourceChange(role, generation)
+      }
+    }
+  }
+
   async loadSource(
     role: SourceRole,
     descriptor: MediaDescriptor,
@@ -2423,8 +2560,14 @@ export class Session {
     this.changingSources.add(role)
     this.reconcileAutoSwitchMute()
     this.disconnectAutoDanmakuForChange(role)
+    const previousDescriptor = this.engine.getState()[role].descriptor
+    const wasWebPlayer = previousDescriptor?.kind === 'youtube-web' || this.engine.isWebPlayer(role)
     let pendingYoutubeVerify: { opId: number; immediateFailure: boolean } | null = null
     try {
+      if (wasWebPlayer && descriptor.kind !== 'youtube-web') {
+        await apiClient.stopYouTubeWebPlayer(role)
+        if (generation !== this.sourceGeneration[role] || this.disposed) return
+      }
       const usesBuffer = descriptor.url.includes('/buffer/')
       if (!usesBuffer) {
         await apiClient.stopBuffer(role)
@@ -2442,6 +2585,7 @@ export class Session {
       const canVerifyYoutubeCodec = !options?.skipYoutubeCodecRecovery
         && !this.qualityBusy[role]
         && descriptor.platform === 'youtube'
+        && descriptor.kind !== 'youtube-web'
         && descriptor.url.includes('/buffer/')
         && isYoutubeLowBitrateCodec(descriptor.videoCodec)
       if (state.status === 'error') {
@@ -2490,6 +2634,7 @@ export class Session {
         const mounted = this.engine.getState()[role].descriptor
         if (mounted
           && mounted.platform === 'youtube'
+          && mounted.kind !== 'youtube-web'
           && mounted.url.includes('/buffer/')
           && isYoutubeLowBitrateCodec(mounted.videoCodec)
           && mounted.url === descriptor.url
@@ -2527,6 +2672,7 @@ export class Session {
     initialDescriptor: MediaDescriptor,
     options: { immediateFailure?: boolean } = {},
   ): Promise<void> {
+    if (initialDescriptor.kind === 'youtube-web') return
     const existingRecovery = this.youtubeCodecRecovery[role]
     const recovery = existingRecovery && existingRecovery.sourceInput === initialDescriptor.input
       ? existingRecovery
@@ -2654,7 +2800,7 @@ export class Session {
             && nextStream.bufferGeneration === activeDesc.bufferGeneration) {
             break
           }
-          const wasPlaying = !this.engine.element(role).paused || this.playingValue
+          const wasPlaying = !this.engine.controlTarget(role).paused || this.playingValue
           const replacement: MediaDescriptor = {
             ...activeDesc,
             url: nextStream.url,
@@ -2682,7 +2828,7 @@ export class Session {
           activeGen = this.sourceGeneration[role]
           if (!stillCurrent()) return
           if (wasPlaying && this.engine.getState()[role].status !== 'error') {
-            void this.engine.element(role).play().catch(() => {})
+            void this.engine.controlTarget(role).play().catch(() => {})
           }
           mounted = true
           if (!isYoutubeLowBitrateCodec(nextStream.videoCodec)) {
@@ -2807,7 +2953,7 @@ export class Session {
             failedIds.add(nextTarget)
             continue
           }
-          const wasPlaying = !this.engine.element(role).paused
+          const wasPlaying = !this.engine.controlTarget(role).paused
           const replacement: MediaDescriptor = {
             ...activeDesc,
             url: nextStream.url,
@@ -2830,7 +2976,7 @@ export class Session {
           activeDesc = replacement
           activeGen = this.sourceGeneration[role]
           if (!stillCurrent()) return
-          if (wasPlaying) void this.engine.element(role).play().catch(() => {})
+          if (wasPlaying) void this.engine.controlTarget(role).play().catch(() => {})
           mounted = true
           if (!isHevcRendition(nextStream.videoCodec, nextStream.quality, nextStream.qualities)) {
             const actualLabel = qualityDisplayLabel(nextStream.qualities, nextStream.quality)
@@ -2872,6 +3018,8 @@ export class Session {
   }
 
   unloadSource(role: SourceRole): void {
+    const previousDescriptor = this.engine.getState()[role].descriptor
+    const wasWebPlayer = previousDescriptor?.kind === 'youtube-web' || this.engine.isWebPlayer(role)
     const reevaluateDanmaku = role === this.autoDanmakuRole() || this.automaticDanmakuOrigin() === role
     this.resetLiveDriftRole(role)
     this.invalidateOffsetRequests()
@@ -2894,6 +3042,7 @@ export class Session {
     ++this.sourceGeneration[role]
     this.changingSources.delete(role)
     this.disconnectAutoDanmakuForChange(role, false)
+    if (wasWebPlayer) void apiClient.stopYouTubeWebPlayer(role)
     void apiClient.stopBuffer(role)
     this.bufferStates = { ...this.bufferStates, [role]: null }
     this.engine.unload(role)
@@ -2935,7 +3084,7 @@ export class Session {
     // Defer invalidating autoSync/playback until the switch actually produces a new buffer generation.
     const initialGeneration = this.sourceGeneration[role]
     const intent = this.playbackIntentRevision
-    const wasPlaying = !this.engine.element(role).paused
+    const wasPlaying = !this.engine.controlTarget(role).paused
     if (!this.acquireQualityBusy(role, opId)) return
     let ownsBusy = true
     const releaseBusy = () => {
@@ -3136,7 +3285,7 @@ export class Session {
           if (hasNewerDeferred(activeStream.bufferGeneration, activeStream.url)) break
           if (!isYoutubeLowBitrateCodec(activeStream.videoCodec)) break
           const currentCodec = activeStream.videoCodec
-          const video = this.engine.element(role)
+          const video = this.engine.controlTarget(role)
           if (wasPlaying && this.engine.getState()[role].status !== 'error') void video.play().catch(() => {})
           let picture = false
           if (this.engine.getState()[role].status !== 'error') {
@@ -3225,10 +3374,10 @@ export class Session {
       const shouldPlay = intent === this.playbackIntentRevision ? wasPlaying : this.playingValue
       if (shouldPlay) {
         try {
-          await this.engine.element(role).play()
+          await this.engine.controlTarget(role).play()
           if (!this.disposed && loadedGeneration === this.sourceGeneration[role]
             && this.playbackIntentRevision !== intent && !this.playingValue) {
-            try { this.engine.element(role).pause() } catch { /* ignore */ }
+            try { this.engine.controlTarget(role).pause() } catch { /* ignore */ }
           }
         } catch { this.notice('warn', fallbackNotice ?? (hasBothSources ? '请恢复两路播放后点击「自动对齐」' : '画质已切换，请恢复播放')); return }
       }
@@ -3244,7 +3393,7 @@ export class Session {
         this.notice('info', '两路就绪后，请点击「自动对齐」')
         return
       }
-      if (SOURCE_ROLES.some((item) => this.engine.element(item).paused)) {
+      if (SOURCE_ROLES.some((item) => this.engine.controlTarget(item).paused)) {
         this.notice('info', '请恢复两路播放后点击「自动对齐」')
         return
       }
@@ -3523,7 +3672,7 @@ export class Session {
 
   private liveTargetOptions(role: SourceRole, currentTime: number | null, includeSealPhase = true): LiveSyncTargetOptions {
     const state = this.engine.getState()[role]
-    const video = this.engine.element(role)
+    const video = this.engine.controlTarget(role)
     const bufferedEnd = currentBufferedEnd(video)
     const seekableEnd = state.timebase?.kind === 'live' ? state.timebase.seekableEnd : null
     return {
@@ -3651,7 +3800,7 @@ export class Session {
     const roleInput = (role: SourceRole): LiveDriftRoleInput => {
       const state = media[role]
       const snap = this.engine.snapshot(role)
-      const video = this.engine.element(role)
+      const video = this.engine.controlTarget(role)
       const isLive = Boolean(state.status === 'ready' && state.isLive && snap?.ready && snap.timebase.kind === 'live')
       const smoothness = this.diagnostics.smoothness(role)
       const stallSummary = this.diagnostics.summary(role)
@@ -3896,8 +4045,8 @@ export class Session {
             return { synced: false, unclean: false }
           }
           this.liveDrift.clearManualHoldback(['official', 'commentary'])
-          const gapO = Math.max(0, targetO - this.engine.element('official').currentTime)
-          const gapC = Math.max(0, targetC - this.engine.element('commentary').currentTime)
+          const gapO = Math.max(0, targetO - this.engine.controlTarget('official').currentTime)
+          const gapC = Math.max(0, targetC - this.engine.controlTarget('commentary').currentTime)
           const sharedGap = Math.min(gapO, gapC)
           if (sharedGap <= 0.15) {
             this.notify()
@@ -3921,7 +4070,7 @@ export class Session {
         this.liveDrift.clearManualHoldback(candidateRoles)
         const entries = candidateRoles.map(candidate => {
           const target = this.roleLiveTarget(candidate)!
-          return { role: candidate, gap: Math.max(0, target - this.engine.element(candidate).currentTime) }
+          return { role: candidate, gap: Math.max(0, target - this.engine.controlTarget(candidate).currentTime) }
         })
         const lagging = entries.filter(entry => entry.gap > 0.15)
         if (lagging.length === 0) {
@@ -3979,8 +4128,8 @@ export class Session {
         return Promise.resolve({ synced: false, unclean: false })
       }
       this.liveDrift.clearManualHoldback(['official', 'commentary'])
-      const gapO = Math.max(0, targetO - this.engine.element('official').currentTime)
-      const gapC = Math.max(0, targetC - this.engine.element('commentary').currentTime)
+      const gapO = Math.max(0, targetO - this.engine.controlTarget('official').currentTime)
+      const gapC = Math.max(0, targetC - this.engine.controlTarget('commentary').currentTime)
       const sharedGap = Math.min(gapO, gapC)
       if (sharedGap <= 0.15) {
         if (hadLiveDrift || hadManualNudge) this.notify()
@@ -4000,7 +4149,7 @@ export class Session {
 
     const entries = candidateRoles.map(candidate => {
       const target = this.roleLiveTarget(candidate)!
-      return { role: candidate, gap: Math.max(0, target - this.engine.element(candidate).currentTime) }
+      return { role: candidate, gap: Math.max(0, target - this.engine.controlTarget(candidate).currentTime) }
     })
     const lagging = entries.filter(entry => entry.gap > 0.15)
     if (lagging.length === 0) {
@@ -4457,7 +4606,7 @@ export class Session {
     const intent = this.playbackIntentRevision
     const held = SOURCE_ROLES.map(candidate => ({
       role: candidate,
-      video: this.engine.element(candidate),
+      video: this.engine.controlTarget(candidate),
       generation: this.sourceGeneration[candidate],
     })).filter(item => !item.video.paused)
     for (const item of held) {
@@ -4519,7 +4668,7 @@ export class Session {
         if (!this.disposed && intent === this.playbackIntentRevision) {
           await Promise.allSettled(held.filter(item =>
             item.generation === this.sourceGeneration[item.role]
-            && item.video === this.engine.element(item.role),
+            && item.video === this.engine.controlTarget(item.role),
           ).map(async item => item.video.play()))
         }
         // Capture any relative advance accrued while elements resumed playback so both seek
@@ -4816,7 +4965,7 @@ export class Session {
     // advances while its sibling is settling, matching `navigateLinkedPlayback`.
     const held = SOURCE_ROLES.map(candidate => ({
       role: candidate,
-      video: this.engine.element(candidate),
+      video: this.engine.controlTarget(candidate),
       generation: this.sourceGeneration[candidate],
     })).filter(item => !item.video.paused)
     const heldRoles = new Set<SourceRole>(held.map(item => item.role))
@@ -4827,7 +4976,7 @@ export class Session {
     // even if the user pauses again before seek() settles.
     const resumedDuringSeek = new Set<SourceRole>()
     const detachPlayListeners = planned.map(entry => {
-      const video = this.engine.element(entry.role)
+      const video = this.engine.controlTarget(entry.role)
       const onPlay = () => { resumedDuringSeek.add(entry.role) }
       video.addEventListener('play', onPlay)
       return () => video.removeEventListener('play', onPlay)
@@ -4928,7 +5077,7 @@ export class Session {
       const afterSnap = this.engine.snapshot(entry.role)
       const after = afterSnap?.currentTime ?? entry.from
       const liveAfterTarget = this.roleLiveTarget(entry.role) ?? entry.target
-      const roleVideo = this.engine.element(entry.role)
+      const roleVideo = this.engine.controlTarget(entry.role)
       const roleResumed = !roleVideo.paused || resumedDuringSeek.has(entry.role)
       const roleWasPlaying = roleResumed || heldRoles.has(entry.role)
       const extrapolatedAdvance = Math.max(0, liveAfterTarget - entry.target)
@@ -4951,7 +5100,7 @@ export class Session {
         || (!stale() && after - entry.from - targetAdvance > 0.05 && remainingGap <= LIVE_EDGE_TOLERANCE_SECONDS)
       )
       const peer: SourceRole = entry.role === 'official' ? 'commentary' : 'official'
-      const peerVideo = this.engine.element(peer)
+      const peerVideo = this.engine.controlTarget(peer)
       const peerWasPlaying = !peerVideo.paused || heldRoles.has(peer)
       const peerSameGen = generations[peer] === this.sourceGeneration[peer]
       const peerAfter = peerSameGen ? (this.engine.snapshot(peer)?.currentTime ?? null) : null
@@ -4986,7 +5135,7 @@ export class Session {
         if (!this.disposed && intent === this.playbackIntentRevision) {
           await Promise.allSettled(held.filter(item =>
             item.generation === this.sourceGeneration[item.role]
-            && item.video === this.engine.element(item.role),
+            && item.video === this.engine.controlTarget(item.role),
           ).map(async item => item.video.play()))
         }
         for (const entry of planned) {
@@ -5338,7 +5487,7 @@ export class Session {
     const capture = this.captureSeekMovement(role, meta?.absorbedLiveLag ?? 0)
     const intent = this.playbackIntentRevision
     const held = holdPair ? SOURCE_ROLES.map(candidate => ({ role: candidate,
-      video: this.engine.element(candidate), generation: this.sourceGeneration[candidate] }))
+      video: this.engine.controlTarget(candidate), generation: this.sourceGeneration[candidate] }))
       .filter(item => !item.video.paused) : []
     for (const item of held) item.video.pause()
     let settledOutcome: MediaSeekOutcome | null = null
@@ -5356,7 +5505,7 @@ export class Session {
       // or source replacement owns playback and must win over this cleanup.
       if (this.disposed || intent !== this.playbackIntentRevision) return
       await Promise.allSettled(held.filter(item => item.generation === this.sourceGeneration[item.role]
-        && item.video === this.engine.element(item.role)).map(async item => item.video.play()))
+        && item.video === this.engine.controlTarget(item.role)).map(async item => item.video.play()))
     })
     let committed = false
     let cachedClean = false
@@ -5677,7 +5826,7 @@ export class Session {
       if (media[role].status !== 'ready' || this.changingSources.has(role) || this.qualityBusy[role]) return false
       const snap = this.engine.snapshot(role)
       if (!snap?.ready || !Number.isFinite(snap.currentTime)) return false
-      const video = this.engine.element(role)
+      const video = this.engine.controlTarget(role)
       return !video.paused && !video.seeking && !video.ended && video.readyState >= minReadyState
     })
   }
@@ -6228,7 +6377,7 @@ export class Session {
   private isSyncReady(role: SourceRole): boolean {
     const media = this.engine.getState()[role]
     if (media.status !== 'ready' || this.changingSources.has(role) || this.qualityBusy[role]
-      || !this.engine.snapshot(role)?.ready || this.engine.element(role).readyState < 3) return false
+      || !this.engine.snapshot(role)?.ready || this.engine.controlTarget(role).readyState < 3) return false
     if (!media.descriptor?.url.includes('/buffer/')) return true
     const buffer = this.bufferStates[role]
     if (buffer) return buffer.state === 'ready' && buffer.seconds >= 4
@@ -6277,7 +6426,7 @@ export class Session {
   private currentLiveBehind(role: SourceRole): number | null {
     const target = this.roleStaticLiveTarget(role)
     if (target === null) return null
-    return Math.max(0, target - this.engine.element(role).currentTime)
+    return Math.max(0, target - this.engine.controlTarget(role).currentTime)
   }
 
   private clampIntentionalExtraLag(role: SourceRole): void {
@@ -6365,7 +6514,7 @@ export class Session {
     if (bufState === 'reconnecting' || bufState === 'stalled' || bufState === 'starting') return null
     const media = this.engine.getState()[role]
     if (media.status !== 'ready') return null
-    const video = this.engine.element(role)
+    const video = this.engine.controlTarget(role)
     if (video.paused || video.ended || video.seeking || video.readyState < 2) return null
     const snap = this.engine.snapshot(role)
     if (!snap?.ready || snap.timebase.kind !== 'live') return null
@@ -6447,7 +6596,7 @@ export class Session {
 
   private waitForReconnectSyncReady(invalidated: () => boolean, timeoutMs = 5_000): Promise<boolean> {
     const ready = (): boolean => SOURCE_ROLES.every(role => {
-      const video = this.engine.element(role)
+      const video = this.engine.controlTarget(role)
       return this.isSyncReady(role) && !video.seeking && !video.paused
     })
     if (invalidated()) return Promise.resolve(false)
@@ -7053,7 +7202,7 @@ export class Session {
     this.abortReconnectCatchupWait()
     this.clearReconnectCatchup()
     this.bumpAutoSwitchObservationEpoch()
-    if (SOURCE_ROLES.some(role => this.engine.element(role).paused)) {
+    if (SOURCE_ROLES.some(role => this.engine.controlTarget(role).paused)) {
       const message = '两路画面需要保持播放，请先恢复播放后重试'
       this.notice('warn', message)
       return {
@@ -7077,7 +7226,7 @@ export class Session {
     try {
       const hasLiveLag = () => SOURCE_ROLES.some(role => {
         const target = this.roleLiveTarget(role)
-        return target !== null && target - this.engine.element(role).currentTime > 0.15
+        return target !== null && target - this.engine.controlTarget(role).currentTime > 0.15
       })
       const livePromise = this.syncPlaybackToLiveDetailed(this.mainRoleValue, { immediate: true, independent: true, preserveRecovery: true })
       // Capture after syncPlaybackToLive synchronously bumped autoRequestRevision (when queuing seeks).
@@ -7183,7 +7332,7 @@ export class Session {
 
   private waitForSyncReadyAfterSeek(invalidated: () => boolean, timeoutMs = 5_000): Promise<boolean> {
     const ready = (): boolean => SOURCE_ROLES.every(role => {
-      const video = this.engine.element(role)
+      const video = this.engine.controlTarget(role)
       return this.isSyncReady(role) && !video.seeking && !video.paused
     })
     if (invalidated()) return Promise.resolve(false)
@@ -7220,7 +7369,7 @@ export class Session {
     const behindOf = (role: SourceRole): number | null => {
       const target = this.roleLiveTarget(role)
       if (target === null) return null
-      return Math.max(0, target - this.engine.element(role).currentTime)
+      return Math.max(0, target - this.engine.controlTarget(role).currentTime)
     }
     const behindO = behindOf('official')
     const behindC = behindOf('commentary')
@@ -7486,8 +7635,8 @@ export class Session {
   private isRolePresentable(role: SourceRole): boolean {
     const state = this.engine.getState()[role]
     if (state.status !== 'ready' || state.error !== null) return false
-    const video = this.engine.element(role)
-    return state.firstFrame || video.readyState >= video.HAVE_CURRENT_DATA
+    const video = this.engine.controlTarget(role)
+    return state.firstFrame || video.readyState >= 2
   }
 
   private isAutoSwitchCommentaryBudgetActive(role: SourceRole): boolean {
@@ -7756,11 +7905,11 @@ export class Session {
       return
     }
     const media = this.engine.getState()[role]
-    const video = this.engine.element(role)
+    const video = this.engine.controlTarget(role)
     const stableNow = media.status === 'ready'
       && media.error === null
       && !media.buffering
-      && video.readyState >= video.HAVE_FUTURE_DATA
+      && video.readyState >= 3
       && this.hasDecodedPicture(role)
     if (!stableNow) {
       rec.stablePresentableSince = null
@@ -7916,8 +8065,8 @@ export class Session {
   private isRoleLivePlayable(role: SourceRole): boolean {
     const media = this.engine.getState()[role]
     if (media.status !== 'ready' || media.error !== null) return false
-    const video = this.engine.element(role)
-    return !video.paused && !video.seeking && !video.ended && video.readyState >= video.HAVE_FUTURE_DATA
+    const video = this.engine.controlTarget(role)
+    return !video.paused && !video.seeking && !video.ended && video.readyState >= 3
   }
 
   private canCheckAutoSwitchScene(): boolean {
@@ -11227,7 +11376,9 @@ export class Session {
       this.clearRoleErrorRecovery(role)
       this.resetQualityState(role)
       ++this.sourceGeneration[role]
-      if (this.engine.getState()[role].descriptor?.url.includes('/buffer/')) void apiClient.stopBuffer(role)
+      const desc = this.engine.getState()[role].descriptor
+      if (desc?.url.includes('/buffer/')) void apiClient.stopBuffer(role)
+      if (desc?.kind === 'youtube-web' || this.engine.isWebPlayer(role)) void apiClient.stopYouTubeWebPlayer(role)
     }
     this.stopScheduler()
     this.disconnectDanmaku()
@@ -11302,7 +11453,7 @@ function youtubeFallbackQualityTarget(
   }
 }
 
-function currentBufferedEnd(video: HTMLVideoElement): number | null {
+function currentBufferedEnd(video: Pick<MediaControlTarget, 'buffered' | 'currentTime'>): number | null {
   const { buffered, currentTime } = video
   if (!buffered || buffered.length === 0) return null
   for (let index = 0; index < buffered.length; index += 1) {

@@ -16,7 +16,7 @@ import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { subscribeLoginStateChanged } from '../core/loginEvents'
 import { SOURCE_ROLES, type MediaDescriptor, type SourceRole } from '../core/types'
 import { activeQualityLabel, isDouyuQualitySteppedDown, sourceQualityUnavailable } from '../media/quality'
-import { Popover, usePopover } from './kit'
+import { Popover, Segmented, usePopover } from './kit'
 import { BrowserImportButton } from './login/BrowserLoginImport'
 import { isLoginPlatformKey, useLoginStatus } from './login/status'
 import { LOGIN_LABEL, ROLE_LABEL, spaced, useOptionalSourceLoader } from './sources'
@@ -58,6 +58,8 @@ interface Side {
   hint?: string
   downgrade: QualityDowngradeNotice | null
   onRetryAuth?: () => void
+  /** Present when this role is a YouTube stream, allowing quick toggle between web player and native buffer. */
+  youtubeMode?: 'browser' | 'native'
 }
 
 /** Huya streams are fetched anonymously; never suggest Huya login for quality step-downs. */
@@ -521,6 +523,29 @@ function useSides(): Side[] {
     if (state.status === 'empty') return []
     const descriptor = state.descriptor
     const load = loader?.state[role]
+    const isYouTube = descriptor?.platform === 'youtube'
+    const isYouTubeWeb = descriptor?.kind === 'youtube-web' || session.isWebPlayer(role)
+    if (isYouTubeWeb) {
+      const ordered = [
+        ...state.quality.filter((option) => option.level >= 0),
+        ...state.quality.filter((option) => option.level < 0),
+      ]
+      return [{
+        role,
+        busy: snapshot.qualityBusy[role],
+        current: state.quality.length > 0 ? activeQualityLabel(state.quality, state.level, state.autoLevel) : '自动',
+        activeCodecTags: activeCodecTagsFor(undefined, descriptor),
+        ...(ordered.length <= 1 ? { hint: '正在获取官网播放器画质列表…' } : {}),
+        downgrade: null,
+        youtubeMode: 'browser',
+        choices: ordered.map((option) => ({
+          key: String(option.level),
+          label: option.label,
+          on: option.level === state.level,
+          pick: () => session.engine.setLevel(role, option.level),
+        })),
+      }]
+    }
     const sourced = descriptor?.sourceQualities ?? []
     if (sourced.length > 0) {
       const selected = descriptor?.sourceQuality ?? ''
@@ -594,6 +619,7 @@ function useSides(): Side[] {
           hint: '当前直播间仅提供此画质',
           downgrade,
           onRetryAuth,
+          ...(isYouTube ? { youtubeMode: 'native' as const } : {}),
           choices: [{ key: only.id, label: only.label, on: true, disabled: true, codecTags, pick: () => {} }],
         }]
       }
@@ -657,6 +683,7 @@ function useSides(): Side[] {
         activeCodecTags,
         downgrade,
         onRetryAuth,
+        ...(isYouTube ? { youtubeMode: 'native' as const } : {}),
         choices,
       }]
     }
@@ -667,6 +694,21 @@ function useSides(): Side[] {
         current: activeQualityLabel(state.quality, state.level, state.autoLevel),
         activeCodecTags: activeCodecTagsFor(undefined, descriptor),
         downgrade: null,
+        ...(isYouTube ? { youtubeMode: 'native' as const } : {}),
+        choices: state.quality.map((option) => ({
+          key: String(option.level), label: option.label, on: option.level === state.level,
+          pick: () => session.engine.setLevel(role, option.level),
+        })),
+      }]
+    }
+    if (isYouTube) {
+      return [{
+        role,
+        busy: snapshot.qualityBusy[role],
+        current: state.quality.length > 0 ? activeQualityLabel(state.quality, state.level, state.autoLevel) : '清晰度',
+        activeCodecTags: activeCodecTagsFor(undefined, descriptor),
+        downgrade: null,
+        youtubeMode: 'native',
         choices: state.quality.map((option) => ({
           key: String(option.level), label: option.label, on: option.level === state.level,
           pick: () => session.engine.setLevel(role, option.level),
@@ -690,9 +732,16 @@ export function QualityMenu(): React.ReactNode {
 }
 
 function SideQuality({ side, main }: { side: Side; main: boolean }): React.ReactNode {
+  const session = useSession()
   const menu = usePopover()
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const prevOpenRef = useRef(false)
+  const mountedRef = useRef(true)
+  const [modeSwitching, setModeSwitching] = useState(false)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   useEffect(() => {
     const wasOpen = prevOpenRef.current
     prevOpenRef.current = menu.popover.open
@@ -700,7 +749,8 @@ function SideQuality({ side, main }: { side: Side; main: boolean }): React.React
   }, [menu.popover.open, side])
   const loader = useOptionalSourceLoader()
   const load = loader?.state[side.role]
-  const canActOnAccount = Boolean(loader && !side.busy && !load?.problem && !load?.busy && !load?.loggingIn)
+  const busy = side.busy || modeSwitching
+  const canActOnAccount = Boolean(loader && !busy && !load?.problem && !load?.busy && !load?.loggingIn)
   const loginPlatform = canActOnAccount ? (load?.login ?? null) : null
   const label = `${ROLE_LABEL[side.role]}清晰度`
   const buttonTitle = [
@@ -736,10 +786,32 @@ function SideQuality({ side, main }: { side: Side; main: boolean }): React.React
         title={buttonTitle}
       >
         <span className="quality-side-name">{ROLE_LABEL[side.role]}</span>
-        <span className="num">{side.busy ? '切换中' : side.current}</span>
+        <span className="num">{busy ? '切换中' : side.current}</span>
       </button>
       <Popover {...menu.popover} className="quality-menu" label={label}>
         <p className="menu-heading">{label}</p>
+        {side.youtubeMode && (
+          <div className="quality-yt-mode">
+            <Segmented<'browser' | 'native'>
+              label={`${ROLE_LABEL[side.role]} YouTube 播放模式`}
+              value={side.youtubeMode}
+              disabled={busy}
+              onChange={(nextMode) => {
+                if (nextMode === side.youtubeMode || busy) return
+                setModeSwitching(true)
+                void session.switchYouTubePlaybackMode(side.role, nextMode)
+                  .catch(() => false)
+                  .finally(() => {
+                    if (mountedRef.current) setModeSwitching(false)
+                  })
+              }}
+              options={[
+                { value: 'browser', label: '网页播放器' },
+                { value: 'native', label: '原生缓冲' },
+              ]}
+            />
+          </div>
+        )}
         <p className="quality-hint">
           当前实际：{side.current}
           {side.activeCodecTags.length > 0 ? ` · ${side.activeCodecTags.join(' / ')}` : ''}
@@ -755,8 +827,8 @@ function SideQuality({ side, main }: { side: Side; main: boolean }): React.React
               aria-label={choice.ariaLabel}
               title={itemTitle}
               className={`menu-item quality-item${choice.on ? ' is-on' : ''}`}
-              disabled={side.busy || choice.disabled}
-              onClick={() => { if (side.busy || choice.disabled) return; choice.pick(); menu.close() }}
+              disabled={busy || choice.disabled}
+              onClick={() => { if (busy || choice.disabled) return; choice.pick(); menu.close() }}
             >
               <span>{choice.label}</span>
               {choice.badge ? (

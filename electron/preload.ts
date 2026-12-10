@@ -6,13 +6,16 @@ import type { DouyuAccountsSnapshot, DouyuTasksSnapshot } from '../server/douyu/
 import { FEATURE_METHODS, type FeatureEvent } from './featureContracts'
 import { EMBEDDED_LOGIN_METHODS, type EmbeddedLoginState } from './embeddedLoginContracts'
 import { BROWSER_IMPORT_METHODS } from './browserImportContracts'
+import { YOUTUBE_WEB_PLAYER_IPC_CHANNEL, YOUTUBE_WEB_PLAYER_METHODS } from './youtubeWebPlayerContracts'
 const embeddedLoginMethods = new Set<string>(EMBEDDED_LOGIN_METHODS)
 const browserImportMethods = new Set<string>(BROWSER_IMPORT_METHODS)
+const youtubeWebPlayerMethods = new Set<string>(YOUTUBE_WEB_PLAYER_METHODS)
 
 const methods = new Set<DesktopMethod>([
   ...FEATURE_METHODS,
   ...EMBEDDED_LOGIN_METHODS,
   ...BROWSER_IMPORT_METHODS,
+  ...YOUTUBE_WEB_PLAYER_METHODS,
   'windowControl', 'getWindowState',
   'listDouyuAccounts', 'addDouyuAccount', 'loginDouyuAccount', 'loginDouyuYubaAccount', 'activateDouyuAccount', 'logoutDouyuAccount', 'removeDouyuAccount',
   'sendDouyuMessage', 'openDouyuTaskRoom', 'getDouyinSendState', 'sendDouyinMessage', 'getHuyaSendState', 'sendHuyaMessage', 'getPlatformSendState', 'sendPlatformMessage',
@@ -32,7 +35,8 @@ const bridge: StreamSyncerBridge = {
     if (!methods.has(method)) {
       return Promise.resolve({ ok: false as const, code: 'unknown-method', message: '未知桌面接口' })
     }
-    const channel = browserImportMethods.has(method) ? 'stream-syncer:browser-import-invoke'
+    const channel = youtubeWebPlayerMethods.has(method) ? YOUTUBE_WEB_PLAYER_IPC_CHANNEL
+      : browserImportMethods.has(method) ? 'stream-syncer:browser-import-invoke'
       : embeddedLoginMethods.has(method) ? 'stream-syncer:embedded-login-invoke'
       : 'stream-syncer:invoke'
     return ipcRenderer.invoke(channel, method, args) as Promise<ApiResult<DesktopMethods[K]['result']>>

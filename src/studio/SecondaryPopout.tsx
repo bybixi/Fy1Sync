@@ -523,6 +523,55 @@ const POPOUT_STYLES = `
     border: 1px solid var(--line-2);
     color: inherit;
   }
+  .popout-web-notice {
+    position: absolute;
+    inset: 0;
+    z-index: 8;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    padding: 24px;
+    background: radial-gradient(circle at center, rgb(24 24 28 / 92%), rgb(13 13 15 / 98%));
+    text-align: center;
+  }
+  .popout-web-notice strong {
+    font-size: 14px;
+    color: var(--chalk);
+  }
+  .popout-web-notice p {
+    margin: 0;
+    max-width: 380px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--ash);
+  }
+  .popout-web-notice .popout-web-error {
+    color: var(--tally);
+  }
+  .popout-web-actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 4px;
+  }
+  .popout-btn.is-primary {
+    background: var(--chalk);
+    border-color: var(--chalk);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .popout-btn.is-primary:hover:not(:disabled) {
+    background: #fff;
+    border-color: #fff;
+  }
+  .popout-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
   ${TOOLTIP_POPOUT_CSS}
   @media (max-width: 560px) {
     .popout-tool-label {
@@ -621,6 +670,7 @@ function PopoutContent({
   label,
   titleTag,
   empty,
+  isWebPlayer,
   statusNotice,
   statusTone,
   statusBadge,
@@ -636,6 +686,7 @@ function PopoutContent({
   label: string
   titleTag?: string
   empty: boolean
+  isWebPlayer: boolean
   statusNotice: string | null
   statusTone: 'info' | 'error'
   statusBadge?: PreviewStatusBadge | null
@@ -649,6 +700,8 @@ function PopoutContent({
   const session = useSession()
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const shellRef = useRef<HTMLDivElement | null>(null)
+  const [switchingNative, setSwitchingNative] = useState(false)
+  const [switchError, setSwitchError] = useState<string | null>(null)
   const [htmlFullscreen, setHtmlFullscreen] = useState(false)
   const [windowControlsAvailable, setWindowControlsAvailable] = useState(false)
   const [windowState, setWindowState] = useState<WindowState>(INITIAL_WINDOW_STATE)
@@ -970,12 +1023,39 @@ function PopoutContent({
     }
   }, [childWindow, session, toggleFullscreen])
 
+  useEffect(() => {
+    if (!isWebPlayer) setSwitchError(null)
+  }, [isWebPlayer, role])
+
+  const switchToNative = useCallback(async (): Promise<void> => {
+    if (switchingNative) return
+    setSwitchingNative(true)
+    setSwitchError(null)
+    try {
+      const ok = await session.switchYouTubePlaybackMode(role, 'native')
+      if (isMountedRef.current && !ok) {
+        setSwitchError('切换为原生缓冲模式失败，请检查网络或 YouTube 登录状态后重试')
+      }
+    } catch {
+      if (isMountedRef.current) setSwitchError('切换为原生缓冲模式失败，请稍后重试')
+    } finally {
+      if (isMountedRef.current) setSwitchingNative(false)
+    }
+  }, [role, session, switchingNative])
+
   // Mirror the synchronized <video> frame-by-frame onto the popout canvas without re-decoding.
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
     const ctx = canvas.getContext('2d', { alpha: false }) ?? canvas.getContext('2d')
     if (!ctx) return
+    if (isWebPlayer) {
+      canvas.width = 16
+      canvas.height = 9
+      ctx.fillStyle = '#000'
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+      return
+    }
     const video = session.engine.element(role)
     let cancelled = false
     let rafId: number | null = null
@@ -1153,7 +1233,7 @@ function PopoutContent({
         canvas.height = 0
       } catch { /* Ignore closed document. */ }
     }
-  }, [childWindow, empty, role, session])
+  }, [childWindow, empty, isWebPlayer, role, session])
 
   const detailText = label || '同步副画面（音频由主窗口控制）'
   const hasCustomCaptionClose = !mac && windowControlsAvailable
@@ -1324,7 +1404,38 @@ function PopoutContent({
       >
         <canvas ref={canvasRef} className="popout-canvas" aria-label={`${ROLE_LABEL[role]}独立画面`} />
         {empty && <p className="popout-empty" role="status">当前没有副画面片源，可在主窗口载入后自动显示</p>}
-        {!empty && statusNotice && (
+        {!empty && isWebPlayer && (
+          <div className="popout-web-notice" role="status">
+            <strong>当前副画面为 YouTube 官网播放器</strong>
+            <p>独立副屏窗口仅支持原生缓冲视频镜像，可一键切换为原生缓冲模式，或收回主窗口查看小画面。</p>
+            <div className="popout-web-actions">
+              <button
+                type="button"
+                className="popout-btn is-primary"
+                disabled={switchingNative}
+                onClick={(event) => {
+                  event.stopPropagation()
+                  void switchToNative()
+                }}
+              >
+                {switchingNative ? '正在切换为原生缓冲…' : '切换为原生缓冲'}
+              </button>
+              <button
+                type="button"
+                className="popout-btn"
+                onClick={(event) => {
+                  event.stopPropagation()
+                  onDock(attachmentId)
+                }}
+              >
+                <Icon name="dockBack" />
+                <span>收回主窗口</span>
+              </button>
+            </div>
+            {switchError && <p className="popout-web-error" role="alert">{switchError}</p>}
+          </div>
+        )}
+        {!empty && !isWebPlayer && statusNotice && (
           <p className="popout-status" data-tone={statusTone} role="status">
             <span className="popout-status-pill">{statusNotice}</span>
           </p>
@@ -1736,6 +1847,7 @@ export function useSecondaryPopout(options: {
   }, [isOpen, session])
 
   const roleMedia = snapshot.media[options.role]
+  const isWebPlayer = !options.empty && (roleMedia.descriptor?.kind === 'youtube-web' || session.isWebPlayer(options.role))
   const qualityBusy = snapshot.qualityBusy[options.role]
   const statusTone: 'info' | 'error' = roleMedia.status === 'error' ? 'error' : 'info'
   const statusNotice = options.empty
@@ -1767,6 +1879,7 @@ export function useSecondaryPopout(options: {
         label={options.label}
         titleTag={titleTag}
         empty={options.empty}
+        isWebPlayer={isWebPlayer}
         statusNotice={statusNotice}
         statusTone={statusTone}
         statusBadge={options.statusBadge}

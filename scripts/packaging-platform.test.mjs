@@ -99,6 +99,7 @@ test('builder keeps Windows targets and exposes architecture-labelled macOS DMG/
   assert.deepEqual(config.linux.target, ['deb', 'AppImage', 'tar.gz'])
   assert.equal(config.mac.artifactName, 'Fy1Sync-${version}-mac-${arch}.${ext}')
   assert.ok(config.files.includes('electron/login-card-preload.cjs'))
+  assert.ok(config.files.includes('electron/youtube-player-preload.cjs'))
   assert.equal(config.copyright, 'Copyright (C) 2026 Fy1ng')
 })
 

@@ -7,7 +7,7 @@
  * big picture and the small one relocates live elements instead of remounting them.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { useChromeInsets, useDockFold, useFullscreen, useOverlayVisibility, usePublishedHeight } from '../app/hooks'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
@@ -16,6 +16,7 @@ import { useCamera } from '../app/useCamera'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../core/commercialBreak'
 import { errorDetails, errorMessage } from '../core/errorDetails'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
+import { YOUTUBE_WEB_PLAYER_PARTITION } from '../../electron/youtubeWebPlayerContracts'
 import type { WindowMode, WorkspacePlayerCommand, WorkspacePlayerReport, WorkspaceSlotSnapshot } from '../../electron/workspaceContracts'
 import { CameraOverlay } from '../ui/CameraOverlay'
 import type { StageInsets } from '../ui/floatingWindow'
@@ -273,6 +274,8 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   }, [])
   const [addingStream, setAddingStream] = useState(false)
   const [statsHudOpen, setStatsHudOpen] = useState(false)
+  const [webInteractive, setWebInteractive] = useState(false)
+  const [pipMountRevision, setPipMountRevision] = useState(0)
   // 赛程 opens over 添加直播间 or the player and closes back to whichever is behind it.
   const [scheduleFrom, setScheduleFrom] = useState<'intake' | 'source' | null>(null)
   const scheduleOpen = scheduleFrom !== null
@@ -382,8 +385,27 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     || (scheduleOpen && onboarding.step?.dialogLabel !== '赛程')
     || (framing && onboarding.step?.dialogLabel !== '摄像头小窗')
 
+  const hasActiveWebPlayer = SOURCE_ROLES.some((role) => (
+    snapshot.media[role].status !== 'empty' && snapshot.media[role].descriptor?.kind === 'youtube-web'
+  ))
   const overlayOpen = embeddedLogin !== null || browserImportOpen || intakeBlocking || favorites || scheduleOpen || settingsAt !== null || framing || tuning || giftOpen || addingStream || onboarding.active
-  const busyChrome = empty || draggingDrawerExpand || favorites || browserImportOpen || intakeBlocking || tuning || giftOpen || settingsAt !== null || addingStream || scheduleOpen || onChrome || switchingQuality || embeddedLogin !== null || onboarding.forceChromeVisible
+  const busyChrome = empty || draggingDrawerExpand || favorites || browserImportOpen || intakeBlocking || tuning || giftOpen || settingsAt !== null || addingStream || scheduleOpen || onChrome || switchingQuality || embeddedLogin !== null || onboarding.forceChromeVisible || webInteractive
+  useEffect(() => {
+    if (!hasActiveWebPlayer || intakeBlocking || upperModalOpen) {
+      setWebInteractive(false)
+    }
+  }, [hasActiveWebPlayer, intakeBlocking, upperModalOpen])
+  useEffect(() => {
+    if (!webInteractive) return
+    const onEscape = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      setWebInteractive(false)
+    }
+    window.addEventListener('keydown', onEscape, true)
+    return () => window.removeEventListener('keydown', onEscape, true)
+  }, [webInteractive])
   const autoSyncRunning = snapshot.autoSync.phase !== 'idle' && snapshot.autoSync.phase !== 'done' && snapshot.autoSync.phase !== 'failed'
   const alignWorking = autoSyncRunning || session.offsetBusy || snapshot.manualNudging || snapshot.liveSyncingForAlign
   const chrome = useOverlayVisibility(3200, !snapshot.playing || busyChrome, alignWorking)
@@ -481,6 +503,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   useEffect(() => () => { swapAnimRef.current?.cancel() }, [])
   const mainMedia = snapshot.media[mainRole]
   const otherMedia = snapshot.media[otherRole]
+  const otherIsWebPlayer = otherMedia.status !== 'empty' && otherMedia.descriptor?.kind === 'youtube-web'
   const officialMedia = snapshot.media.official
   const officialLoad = loader.state.official
   const officialBuffer = snapshot.buffers.official
@@ -531,14 +554,14 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     const liveSnap = session.snapshot
     const liveMedia = session.engine.getState()
     const liveOfficial = liveMedia.official
-    const officialElement = session.engine.element('official')
+    const officialTarget = session.engine.controlTarget('official')
     const liveLoad = loaderRef.current.state.official
     const liveBuffer = liveSnap.buffers.official
     const liveCurrentBuffer = liveBuffer && (!liveLoad.busy || liveBuffer !== liveLoad.staleBuffer)
       ? liveBuffer
       : null
-    const liveOfficialPaused = liveOfficial.paused || officialElement.paused
-    const liveOfficialSeeking = liveOfficial.seeking || officialElement.seeking
+    const liveOfficialPaused = liveOfficial.paused || officialTarget.paused
+    const liveOfficialSeeking = liveOfficial.seeking || officialTarget.seeking
     const liveHealth = classifyOfficialHealth({
       status: liveOfficial.status,
       buffering: liveOfficial.buffering,
@@ -877,6 +900,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
   const handlePipMount = useCallback((node: HTMLDivElement | null) => {
     const previous = pipMountRef.current
     pipMountRef.current = node
+    if (previous !== node) setPipMountRevision((count) => count + 1)
     if (node) {
       // Restore the secondary `<video>` immediately on React 19 StrictMode child ref replays,
       // where `ref(null)` -> `ref(node)` runs without re-triggering parent `useLayoutEffect`.
@@ -1080,7 +1104,7 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
     >
       <BrowserLoginImportProvider onOpenChange={setBrowserImportOpen}>
         <DanmakuActionsProvider onOpenRecords={openRecords}>
-        <main className="theater" ref={theater} data-chrome={chrome.visible ? 'on' : 'off'} {...chrome.handlers}
+        <main className="theater" ref={theater} data-chrome={chrome.visible ? 'on' : 'off'} data-pip-web-player={otherIsWebPlayer && showPreview ? 'true' : undefined} {...chrome.handlers}
           onPointerMove={(event) => {
             if (onChrome && !(event.target instanceof Element && event.target.closest('.topbar, .dock, .drawer-expand, .quick-say-tab'))) setOnChrome(false)
             chrome.handlers.onPointerMove()
@@ -1164,6 +1188,18 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
                 <Icon name="plus" />
               </button>
               <PlaybackStatsToggle open={statsHudOpen} onToggle={() => setStatsHudOpen((open) => !open)} />
+              {hasActiveWebPlayer && (
+                <button
+                  type="button"
+                  className={`btn-glass small web-interact-btn${webInteractive ? ' is-on' : ''}`}
+                  aria-pressed={webInteractive}
+                  aria-label={webInteractive ? '退出网页交互' : '网页交互'}
+                  title={webInteractive ? '退出网页交互，恢复快捷键与悬浮栏操作 (Esc)' : '临时解锁 YouTube 网页点击（如关闭弹窗或完成验证）'}
+                  onClick={() => setWebInteractive((active) => !active)}
+                >
+                  <span>{webInteractive ? '退出交互' : '网页交互'}</span>
+                </button>
+              )}
             </div>
             {/* With the chat open, 设置 lives in its header; without it, here. */}
             {!chatOpen && (
@@ -1279,6 +1315,18 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
               const stageInsets = split ? ZERO_INSETS : chromeInsets
               return <>
                 <div className="theater-main" ref={mainHostRef} data-role={mainRole} />
+                <YouTubeWebviewLayer
+                  mainRole={mainRole}
+                  showPreview={showPreview}
+                  intakeBlocking={intakeBlocking}
+                  interactive={webInteractive}
+                  chromeVisible={chrome.visible}
+                  chatOpen={chatOpen}
+                  pipMountRevision={pipMountRevision}
+                  mainHostRef={mainHostRef}
+                  pipMountRef={pipMountRef}
+                  theaterRef={theater}
+                />
                 <DanmakuStage
                   onReply={() => {
                     if (chatOpen) return
@@ -1526,6 +1574,248 @@ function StudioView({ settingsAt, setSettingsAt, giftOpen, setGiftOpen, giftBusy
         {secondaryPopout.portal}
         </DanmakuActionsProvider>
       </BrowserLoginImportProvider>
+    </div>
+  )
+}
+
+type WebviewPlacement = 'main' | 'pip' | 'parked'
+
+interface SlotRect {
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
+function sameSlotRect(a: SlotRect | null, b: SlotRect | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return Math.abs(a.left - b.left) < 0.5
+    && Math.abs(a.top - b.top) < 0.5
+    && Math.abs(a.width - b.width) < 0.5
+    && Math.abs(a.height - b.height) < 0.5
+}
+
+function measureSlotRelativeTo(target: HTMLElement | null, layer: HTMLElement | null): SlotRect | null {
+  if (!target || !layer) return null
+  const layerRect = layer.getBoundingClientRect()
+  const targetRect = target.getBoundingClientRect()
+  if (targetRect.width <= 0 || targetRect.height <= 0) return null
+  return {
+    left: targetRect.left - layerRect.left,
+    top: targetRect.top - layerRect.top,
+    width: targetRect.width,
+    height: targetRect.height,
+  }
+}
+
+/**
+ * Single persistent container for active YouTube official `<webview>` instances.
+ *
+ * Chromium reloads a `<webview>` whenever it is reparented in the DOM, so each active
+ * `youtube-web` role stays mounted inside this one layer across main <-> preview role swaps
+ * and PiP show/hide toggles, while CSS bounds track `.theater-main` / `.pip-mount` via
+ * `ResizeObserver`.
+ */
+function YouTubeWebviewLayer({
+  mainRole,
+  showPreview,
+  intakeBlocking,
+  interactive,
+  chromeVisible,
+  chatOpen,
+  pipMountRevision,
+  mainHostRef,
+  pipMountRef,
+  theaterRef,
+}: {
+  mainRole: SourceRole
+  showPreview: boolean
+  intakeBlocking: boolean
+  interactive: boolean
+  chromeVisible: boolean
+  chatOpen: boolean
+  pipMountRevision: number
+  mainHostRef: React.RefObject<HTMLDivElement | null>
+  pipMountRef: React.RefObject<HTMLDivElement | null>
+  theaterRef: React.RefObject<HTMLElement | null>
+}): React.ReactNode {
+  const session = useSession()
+  const snapshot = useSessionSnapshot()
+  const layerRef = useRef<HTMLDivElement | null>(null)
+  const [rects, setRects] = useState<{ main: SlotRect | null; pip: SlotRect | null }>({ main: null, pip: null })
+
+  const activeRoles = SOURCE_ROLES.filter((role) => (
+    snapshot.media[role].status !== 'empty' && snapshot.media[role].descriptor?.kind === 'youtube-web'
+  ))
+  const hasAny = activeRoles.length > 0
+
+  useLayoutEffect(() => {
+    if (!hasAny) return
+    const layer = layerRef.current
+    const mainTarget = mainHostRef.current
+    const pipTarget = pipMountRef.current
+    const pipContainer = pipTarget?.closest<HTMLElement>('.pip') ?? null
+    const theater = theaterRef.current
+    let rafId: number | null = null
+    let trackingUntil = 0
+
+    const sync = (): void => {
+      const nextMain = measureSlotRelativeTo(mainHostRef.current, layerRef.current)
+      const nextPip = showPreview ? measureSlotRelativeTo(pipMountRef.current, layerRef.current) : null
+      setRects((prev) => (
+        sameSlotRect(prev.main, nextMain) && sameSlotRect(prev.pip, nextPip)
+          ? prev
+          : { main: nextMain, pip: nextPip }
+      ))
+    }
+
+    const startTracking = (durationMs: number): void => {
+      trackingUntil = Math.max(trackingUntil, performance.now() + durationMs)
+      if (rafId !== null) return
+      const step = (): void => {
+        rafId = null
+        sync()
+        const dragging = pipContainer?.getAttribute('data-dragging') === 'true'
+          || theater?.hasAttribute('data-window-dragging') === true
+        if (dragging || performance.now() < trackingUntil) {
+          rafId = requestAnimationFrame(step)
+        }
+      }
+      rafId = requestAnimationFrame(step)
+    }
+
+    sync()
+    // Follow CSS transitions (chat drawer resize, chrome auto-hide bottom transition, PiP enter).
+    startTracking(300)
+
+    const resizeObserver = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(() => sync())
+      : null
+    if (resizeObserver) {
+      if (layer) resizeObserver.observe(layer)
+      if (mainTarget) resizeObserver.observe(mainTarget)
+      if (pipTarget) resizeObserver.observe(pipTarget)
+    }
+
+    const mutationObserver = typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(() => {
+          sync()
+          startTracking(260)
+        })
+      : null
+    if (mutationObserver) {
+      if (pipContainer) {
+        mutationObserver.observe(pipContainer, {
+          attributes: true,
+          attributeFilter: ['style', 'data-dragging', 'data-placed'],
+        })
+      }
+      if (theater) {
+        mutationObserver.observe(theater, {
+          attributes: true,
+          attributeFilter: ['data-chrome', 'data-window-dragging'],
+        })
+      }
+    }
+
+    const onWindowResize = (): void => sync()
+    window.addEventListener('resize', onWindowResize)
+    return () => {
+      window.removeEventListener('resize', onWindowResize)
+      resizeObserver?.disconnect()
+      mutationObserver?.disconnect()
+      if (rafId !== null) cancelAnimationFrame(rafId)
+    }
+  }, [hasAny, mainRole, showPreview, chromeVisible, chatOpen, pipMountRevision, mainHostRef, pipMountRef, theaterRef])
+
+  return (
+    <div className="youtube-webview-layer" ref={layerRef} aria-hidden={!interactive || undefined}>
+      {SOURCE_ROLES.map((role) => {
+        const media = snapshot.media[role]
+        const descriptor = media.descriptor
+        if (media.status === 'empty' || descriptor?.kind !== 'youtube-web') return null
+        const placement: WebviewPlacement = intakeBlocking
+          ? 'parked'
+          : role === mainRole
+            ? 'main'
+            : showPreview
+              ? 'pip'
+              : 'parked'
+        const rect = placement === 'main' ? rects.main : placement === 'pip' ? rects.pip : null
+        const slotInteractive = interactive && placement !== 'parked'
+        return (
+          <YouTubeWebviewSlot
+            key={`${role}:${session.sourceRevision(role)}`}
+            role={role}
+            url={descriptor.url}
+            partition={descriptor.youtubeWebPartition || YOUTUBE_WEB_PLAYER_PARTITION}
+            placement={placement}
+            rect={rect}
+            interactive={slotInteractive}
+          />
+        )
+      })}
+    </div>
+  )
+}
+
+function YouTubeWebviewSlot({
+  role,
+  url,
+  partition,
+  placement,
+  rect,
+  interactive,
+}: {
+  role: SourceRole
+  url: string
+  partition: string
+  placement: WebviewPlacement
+  rect: SlotRect | null
+  interactive: boolean
+}): React.ReactNode {
+  const session = useSession()
+  const webviewRef = useRef<HTMLElement | null>(null)
+  const bindWebview = useCallback((node: HTMLElement | null) => {
+    webviewRef.current = node
+    session.engine.attachWebviewElement(role, node)
+  }, [role, session])
+
+  useEffect(() => () => {
+    if (webviewRef.current) {
+      webviewRef.current = null
+      session.engine.attachWebviewElement(role, null)
+    }
+  }, [role, session])
+
+  const style: React.CSSProperties = placement === 'parked'
+    ? { transform: 'translate3d(0px, 0px, 0px)' }
+    : rect
+      ? {
+          transform: `translate3d(${rect.left}px, ${rect.top}px, 0px)`,
+          width: `${rect.width}px`,
+          height: `${rect.height}px`,
+        }
+      : placement === 'main'
+        ? { left: 0, top: 0, width: '100%', height: '100%' }
+        : { transform: 'translate3d(0px, 0px, 0px)', width: '2px', height: '2px', opacity: 0.001 }
+
+  return (
+    <div
+      className="youtube-webview-slot"
+      data-role={role}
+      data-placement={placement}
+      data-interactive={interactive ? 'true' : undefined}
+      style={style}
+    >
+      {createElement('webview', {
+        ref: bindWebview,
+        className: 'youtube-webview',
+        partition,
+        src: url,
+        tabIndex: interactive ? 0 : -1,
+      })}
     </div>
   )
 }

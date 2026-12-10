@@ -72,6 +72,10 @@ const PLAYER_ONLY_METHODS = new Set<string>([
   'peerSyncDisconnect',
   'peerSyncSend',
   'peerSyncStatus',
+  'prepareYouTubeWebPlayer',
+  'stopYouTubeWebPlayer',
+  'setYouTubeWebMuted',
+  'captureYouTubeWebFrame',
 ])
 
 /** Window controls for the Player-owned secondary popout are never delegated to start or restricted windows. */

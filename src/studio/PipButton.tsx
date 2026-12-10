@@ -36,10 +36,14 @@ export function PipButton(): React.ReactNode {
   const menu = usePopover()
   const [pip, setPip] = useState<PipState | null>(null)
   const [native, setNative] = useState(false)
+  const [switchingNative, setSwitchingNative] = useState(false)
   const [problem, setProblem, problemDetail] = useErrorState()
   const revision = useRef(0)
   const loaded = media[mainRole].status !== 'empty'
   const enhancedRole: SourceRole = media.commentary.status !== 'empty' ? 'commentary' : mainRole
+  const mainIsWeb = loaded && (media[mainRole].descriptor?.kind === 'youtube-web' || session.isWebPlayer(mainRole))
+  const enhancedIsWeb = media[enhancedRole].status !== 'empty'
+    && (media[enhancedRole].descriptor?.kind === 'youtube-web' || session.isWebPlayer(enhancedRole))
 
   useEffect(() => {
     let live = true
@@ -75,7 +79,11 @@ export function PipButton(): React.ReactNode {
 
   const toggleNative = (): void => {
     setProblem(null)
-    const controls = new PlaybackControls(session.engine.element(mainRole))
+    if (mainIsWeb && !native) {
+      setProblem('YouTube 官网播放器暂不支持系统画中画，请切换为原生缓冲模式后使用')
+      return
+    }
+    const controls = new PlaybackControls(session.engine.controlTarget(mainRole))
     void controls.toggleNativePip().then((result) => {
       setNative(result.active)
       if (!result.ok && result.reason) setProblem(displayError(result, NATIVE_REASON[result.reason] ?? NATIVE_REASON.failed!))
@@ -85,6 +93,10 @@ export function PipButton(): React.ReactNode {
 
   const toggleEnhanced = async (): Promise<void> => {
     setProblem(null)
+    if (!enhancedOpen && enhancedIsWeb) {
+      setProblem('YouTube 官网播放器暂不支持增强画中画，请切换为原生缓冲模式后使用')
+      return
+    }
     const result = enhancedOpen
       ? await apiClient.feature('closeEnhancedPip', undefined)
       : await apiClient.feature('openEnhancedPip', { id: enhancedRole })
@@ -95,6 +107,20 @@ export function PipButton(): React.ReactNode {
     else menu.close()
   }
 
+  const switchRoleToNative = async (role: SourceRole): Promise<void> => {
+    if (switchingNative) return
+    setSwitchingNative(true)
+    setProblem(null)
+    try {
+      const ok = await session.switchYouTubePlaybackMode(role, 'native')
+      if (!ok) setProblem('切换原生缓冲模式失败，请检查网络或登录状态后重试')
+    } catch (caught) {
+      setProblem(displayError(caught, '切换原生缓冲模式失败'))
+    } finally {
+      setSwitchingNative(false)
+    }
+  }
+
   return (
     <div className="pip-control">
       <button type="button" className={`icon-btn ${native || enhancedOpen ? 'is-on' : ''}`.trim()} {...menu.trigger}
@@ -102,14 +128,35 @@ export function PipButton(): React.ReactNode {
         <Icon name="pip" />
       </button>
       <Popover {...menu.popover} className="pip-menu" label="画中画">
-        <button type="button" className="menu-item" onClick={toggleNative}>
+        <button type="button" className="menu-item" onClick={toggleNative} disabled={switchingNative}>
           {native ? '关闭系统画中画' : '系统画中画'}
-          <span className="menu-note">仅画面</span>
+          <span className="menu-note">{mainIsWeb && !native ? '需原生缓冲' : '仅画面'}</span>
         </button>
-        <button type="button" className="menu-item" onClick={() => void toggleEnhanced().catch(setProblem)} disabled={pip?.phase === 'opening'}>
+        <button type="button" className="menu-item" onClick={() => void toggleEnhanced().catch(setProblem)} disabled={pip?.phase === 'opening' || switchingNative}>
           {pip?.phase === 'opening' ? '正在打开' : enhancedOpen ? '关闭增强画中画' : '增强画中画'}
-          <span className="menu-note">{enhancedRole === mainRole ? enhancedFeatures : `播放解说，${enhancedFeatures}`}</span>
+          <span className="menu-note">
+            {enhancedIsWeb && !enhancedOpen
+              ? '需原生缓冲'
+              : enhancedRole === mainRole ? enhancedFeatures : `播放解说，${enhancedFeatures}`}
+          </span>
         </button>
+        {(mainIsWeb || enhancedIsWeb) && (
+          <div className="pip-web-notice" role="status">
+            <p className="menu-meta">
+              {enhancedIsWeb
+                ? '当前为 YouTube 官网播放器，画中画需使用原生缓冲模式。'
+                : '当前主画面为 YouTube 官网播放器，系统画中画需原生缓冲模式（增强画中画可继续播解说）。'}
+            </p>
+            <button
+              type="button"
+              className="btn-quiet small"
+              disabled={switchingNative}
+              onClick={() => void switchRoleToNative(enhancedIsWeb ? enhancedRole : mainRole)}
+            >
+              {switchingNative ? '正在切换…' : '切换为原生缓冲'}
+            </button>
+          </div>
+        )}
         {problem && <p className="form-error" role="alert"><ErrorText error={problemDetail ?? problem} message={problem} /></p>}
       </Popover>
     </div>

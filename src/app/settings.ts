@@ -23,6 +23,8 @@ export const SETTINGS_KEY = 'stream-sync.settings.v1'
 export type CameraUpscaleTier = 'off' | 'performance' | 'quality'
 /** Default YouTube live stream target quality. */
 export type YouTubeDefaultQuality = '1080p' | '1440p' | 'highest'
+/** How YouTube live streams are played: auto prefers official web player, browser forces web player, native forces local buffer. */
+export type YouTubePlaybackMode = 'auto' | 'browser' | 'native'
 /** Previous saved mode values are normalized to frame-hash when settings are loaded. */
 export type RecognitionMode = 'frame-hash'
 
@@ -82,6 +84,8 @@ export interface AppSettings {
   preferAdaptive: boolean
   /** Legacy synchronized YouTube preference retained for serialized settings compatibility. */
   youtubeDefaultQuality: YouTubeDefaultQuality
+  /** YouTube live stream playback mode: auto (prefer official web player), browser, or native buffer. */
+  youtubePlaybackMode: YouTubePlaybackMode
   cameraUpscale: CameraUpscaleTier
   /**
    * Experimental: anything that writes to Douyu as the viewer (sending, +1, mute, gifts, room
@@ -129,6 +133,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoHighestQuality: true,
   preferAdaptive: true,
   youtubeDefaultQuality: 'highest',
+  youtubePlaybackMode: 'auto',
   cameraUpscale: 'performance',
   douyuWrites: false,
 }
@@ -253,6 +258,10 @@ export function mergeSettings(raw: unknown): AppSettings {
     autoHighestQuality,
     preferAdaptive,
     youtubeDefaultQuality,
+    youtubePlaybackMode: stored.youtubePlaybackMode === 'auto'
+      || stored.youtubePlaybackMode === 'browser'
+      || stored.youtubePlaybackMode === 'native'
+      ? stored.youtubePlaybackMode : defaults.youtubePlaybackMode,
     cameraUpscale: stored.cameraUpscale === 'off' || stored.cameraUpscale === 'performance' || stored.cameraUpscale === 'quality'
       ? stored.cameraUpscale : defaults.cameraUpscale,
     douyuWrites: boolean(stored.douyuWrites, defaults.douyuWrites),

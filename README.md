@@ -7,20 +7,20 @@
   自动算出两路直播差了几秒, 把快的那一路延后, 让画面, 解说和弹幕落在同一时刻.
 </p>
 
-> **Fork 增强版说明（[bybixi/Fy1Sync](https://github.com/bybixi/Fy1Sync)）**：本分支基于上游 [Fy1ng/Fy1Sync](https://github.com/Fy1ng/Fy1Sync) `v0.8.0` 构建，新增 **YouTube 官网播放器（浏览器模式）**，在看 YouTube 直播时可自动切换至 Electron 加固内嵌官网 Web 播放器，绕开 `TVHTML5` 代理单线限速，实现 4K60 满速起播、即时切画质，并完整保留弹幕叠加、主播摄像头小窗、DVR 回退对齐、倍速追帧与自动对齐功能。
-> - **Fork 构建下载**：前往 [bybixi/Fy1Sync Releases](https://github.com/bybixi/Fy1Sync/releases/latest) 下载 `Fy1Sync-0.8.0-*` 安装包（已通过 GitHub Actions 全平台构建与测试）。
+> **Fork 增强版说明（[bybixi/Fy1Sync](https://github.com/bybixi/Fy1Sync)）**：本分支基于上游 [Fy1ng/Fy1Sync](https://github.com/Fy1ng/Fy1Sync) `v0.9.0` 构建，新增 **YouTube 官网播放器（浏览器模式）**，在看 YouTube 直播时可自动切换至 Electron 加固内嵌官网 Web 播放器，绕开 `TVHTML5` 代理单线限速，实现 4K60 满速起播、即时切画质，并完整兼容 `v0.9.0` 的新分屏布局、五平台直播搜索、弹幕叠加、主播摄像头小窗、DVR 回退对齐、倍速追帧与自动对齐功能。
+> - **Fork 构建下载**：点击下方按钮或前往 [Releases 页面](https://github.com/bybixi/Fy1Sync/releases/latest) 下载 `Fy1Sync-0.9.1-*` 安装包（已通过 GitHub Actions 全平台构建与测试）。
 
 <p align="center">
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.9.0/Fy1Sync-0.9.0-win-x64-nsis.exe"><img src="https://img.shields.io/badge/Windows%20%E5%AE%89%E8%A3%85%E7%89%88-.exe%20%E7%9B%B4%E9%93%BE%E4%B8%8B%E8%BD%BD-6fd3a8?style=for-the-badge&labelColor=18181b" alt="下载 Windows 安装包 (.exe)"></a>
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.9.0/Fy1Sync-0.9.0-win-x64-portable.zip"><img src="https://img.shields.io/badge/Windows%20%E5%85%8D%E5%AE%89%E8%A3%85-.zip%20%E4%BE%BF%E6%90%BA%E7%89%88-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 Windows 便携包 (.zip)"></a><br>
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.9.0/Fy1Sync-0.9.0-mac-arm64.dmg"><img src="https://img.shields.io/badge/macOS%20Apple%20%E8%8A%AF%E7%89%87-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Apple 芯片安装包 (.dmg)"></a>
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.9.0/Fy1Sync-0.9.0-mac-x64.dmg"><img src="https://img.shields.io/badge/macOS%20Intel-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Intel 安装包 (.dmg)"></a>
+  <a href="https://github.com/bybixi/Fy1Sync/releases/download/v0.9.1/Fy1Sync-0.9.1-win-x64-nsis.exe"><img src="https://img.shields.io/badge/Windows%20%E5%AE%89%E8%A3%85%E7%89%88-.exe%20%E7%9B%B4%E9%93%BE%E4%B8%8B%E8%BD%BD-6fd3a8?style=for-the-badge&labelColor=18181b" alt="下载 Windows 安装包 (.exe)"></a>
+  <a href="https://github.com/bybixi/Fy1Sync/releases/download/v0.9.1/Fy1Sync-0.9.1-win-x64-portable.zip"><img src="https://img.shields.io/badge/Windows%20%E5%85%8D%E5%AE%89%E8%A3%85-.zip%20%E4%BE%BF%E6%90%BA%E7%89%88-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 Windows 便携包 (.zip)"></a><br>
+  <a href="https://github.com/bybixi/Fy1Sync/releases/download/v0.9.1/Fy1Sync-0.9.1-mac-arm64.dmg"><img src="https://img.shields.io/badge/macOS%20Apple%20%E8%8A%AF%E7%89%87-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Apple 芯片安装包 (.dmg)"></a>
+  <a href="https://github.com/bybixi/Fy1Sync/releases/download/v0.9.1/Fy1Sync-0.9.1-mac-x64.dmg"><img src="https://img.shields.io/badge/macOS%20Intel-.dmg-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 macOS Intel 安装包 (.dmg)"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases/latest"><img src="https://img.shields.io/github/v/release/Fy1ng/Fy1Sync?style=flat-square&label=%E6%9C%80%E6%96%B0%E7%89%88&labelColor=18181b&color=f3f0ea" alt="最新版本"></a>
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases"><img src="https://img.shields.io/github/downloads/Fy1ng/Fy1Sync/total?style=flat-square&label=%E4%B8%8B%E8%BD%BD&labelColor=18181b&color=f3f0ea" alt="累计下载量"></a>
-  <a href="https://github.com/Fy1ng/Fy1Sync/releases"><img src="https://img.shields.io/github/release-date/Fy1ng/Fy1Sync?style=flat-square&label=%E6%9C%80%E8%BF%91%E5%8F%91%E5%B8%83&labelColor=18181b&color=6fd3a8" alt="最近一次发布的日期"></a>
+  <a href="https://github.com/bybixi/Fy1Sync/releases/latest"><img src="https://img.shields.io/github/v/release/bybixi/Fy1Sync?style=flat-square&label=%E6%9C%80%E6%96%B0%E7%89%88&labelColor=18181b&color=f3f0ea" alt="最新版本"></a>
+  <a href="https://github.com/bybixi/Fy1Sync/releases"><img src="https://img.shields.io/github/downloads/bybixi/Fy1Sync/total?style=flat-square&label=%E4%B8%8B%E8%BD%BD&labelColor=18181b&color=f3f0ea" alt="累计下载量"></a>
+  <a href="https://github.com/bybixi/Fy1Sync/releases"><img src="https://img.shields.io/github/release-date/bybixi/Fy1Sync?style=flat-square&label=%E6%9C%80%E8%BF%91%E5%8F%91%E5%B8%83&labelColor=18181b&color=6fd3a8" alt="最近一次发布的日期"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-GPL--3.0--or--later-f3f0ea?style=flat-square&labelColor=18181b" alt="许可: GPL-3.0-or-later"></a>
 </p>
 

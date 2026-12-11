@@ -16,7 +16,7 @@ test('renderReleaseNotes places clickable multi-platform download links and onbo
   assert.ok(changelogHeading > onboardingHeading)
 
   for (const filename of [...expectedReleasePackages('0.5.1'), 'SHA256SUMS.txt']) {
-    assert.ok(output.includes(`https://github.com/Fy1ng/Fy1Sync/releases/download/v0.5.1/${filename}`), `missing GitHub link for ${filename}`)
+    assert.ok(output.includes(`https://github.com/bybixi/Fy1Sync/releases/download/v0.5.1/${filename}`), `missing GitHub link for ${filename}`)
     assert.ok(output.includes(`https://gitcode.com/Fy1ng/Fy1Sync/releases/download/v0.5.1/${filename}`), `missing GitCode link for ${filename}`)
   }
 
@@ -48,6 +48,6 @@ test('README.md keeps direct download buttons aligned with package.json version'
   const mixedWithGitcode = `${readme}\nhttps://gitcode.com/Fy1ng/Fy1Sync/releases/download/v${pkg.version}/Fy1Sync-${pkg.version}-win-x64-nsis.exe`
   assert.throws(() => verifyReadmeDownloadLinks(mixedWithGitcode, pkg.version, { host: 'github' }))
 
-  const withLinux = `${readme}\nhttps://github.com/Fy1ng/Fy1Sync/releases/download/v${pkg.version}/Fy1Sync-${pkg.version}-linux-x64.deb`
+  const withLinux = `${readme}\nhttps://github.com/bybixi/Fy1Sync/releases/download/v${pkg.version}/Fy1Sync-${pkg.version}-linux-x64.deb`
   assert.throws(() => verifyReadmeDownloadLinks(withLinux, pkg.version, { host: 'github' }))
 })

@@ -20,7 +20,7 @@ async function git(cwd, args) {
 test('renderGitcodeReadme converts GitHub README to GitCode-only download links', () => {
   const converted = renderGitcodeReadme(repoReadme, pkg.version)
   verifyReadmeDownloadLinks(converted, pkg.version, { host: 'gitcode' })
-  assert.doesNotMatch(converted, /https:\/\/github\.com\/Fy1ng\/Fy1Sync\/releases/)
+  assert.doesNotMatch(converted, /https:\/\/github\.com\/bybixi\/Fy1Sync\/releases/)
   assert.ok(converted.includes('[Releases 页面](https://gitcode.com/Fy1ng/Fy1Sync/releases)'))
   assert.ok(converted.includes('直接点页面顶部的下载按钮即可, 也可以到 [Releases 页面](https://gitcode.com/Fy1ng/Fy1Sync/releases) 按系统选择安装包.'))
 })
@@ -29,7 +29,7 @@ test('renderGitcodeReadme rejects README containing GitCode or Linux direct link
   const mixed = `${repoReadme}\nhttps://gitcode.com/Fy1ng/Fy1Sync/releases/download/v${pkg.version}/Fy1Sync-${pkg.version}-win-x64-nsis.exe`
   assert.throws(() => renderGitcodeReadme(mixed, pkg.version))
 
-  const withLinux = `${repoReadme}\nhttps://github.com/Fy1ng/Fy1Sync/releases/download/v${pkg.version}/Fy1Sync-${pkg.version}-linux-x64.AppImage`
+  const withLinux = `${repoReadme}\nhttps://github.com/bybixi/Fy1Sync/releases/download/v${pkg.version}/Fy1Sync-${pkg.version}-linux-x64.AppImage`
   assert.throws(() => renderGitcodeReadme(withLinux, pkg.version))
 })
 

@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
-export const GITHUB_REPO = 'https://github.com/Fy1ng/Fy1Sync'
+export const GITHUB_REPO = 'https://github.com/bybixi/Fy1Sync'
 export const GITCODE_REPO = 'https://gitcode.com/Fy1ng/Fy1Sync'
 export const README_DIRECT_DOWNLOAD_SUFFIXES = [
   'win-x64-nsis.exe',

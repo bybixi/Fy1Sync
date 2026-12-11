@@ -35,7 +35,7 @@ test('syncGitcodeRelease skips cleanly when --if-configured is set without token
   assert.deepEqual(result, { skipped: true, uploaded: [], reused: [] })
 })
 
-test('syncGitcodeRelease creates missing release and uploads all 13 artifacts with SHA256SUMS.txt last', async () => {
+test('syncGitcodeRelease creates missing release and uploads all expected artifacts with SHA256SUMS.txt last', async () => {
   const { dir, names } = await createArtifactDirectory('0.5.1')
   try {
     const calls = []
@@ -72,7 +72,7 @@ test('syncGitcodeRelease creates missing release and uploads all 13 artifacts wi
       fetchImpl,
     })
     assert.equal(outcome.skipped, false)
-    assert.equal(outcome.uploaded.length, 13)
+    assert.equal(outcome.uploaded.length, names.length)
     assert.equal(outcome.reused.length, 0)
     assert.equal(outcome.uploaded.at(-1), 'SHA256SUMS.txt')
     assert.deepEqual([...outcome.uploaded].sort(), [...names].sort())
@@ -193,11 +193,11 @@ test('syncGitcodeRelease re-uploads same-size rebuilt package and SHA256SUMS.txt
       },
     })
 
-    assert.equal(outcome.reused.length, 11)
+    assert.equal(outcome.reused.length, packages.length - 1)
     assert.deepEqual(outcome.uploaded, [changedPkg, 'SHA256SUMS.txt'])
     assert.deepEqual(deletedIds, [100, 200])
 
-    // When remote SHA256SUMS.txt matches local byte-for-byte and all 12 hashes/sizes match, reuse all 13.
+    // When remote SHA256SUMS.txt matches local byte-for-byte and all hashes/sizes match, reuse all.
     const currentLocalSums = await readFile(path.join(dir, 'SHA256SUMS.txt'), 'utf8')
     const secondOutcome = await syncGitcodeRelease({
       version: '0.5.1',
@@ -218,7 +218,7 @@ test('syncGitcodeRelease re-uploads same-size rebuilt package and SHA256SUMS.txt
       },
     })
     assert.deepEqual(secondOutcome.uploaded, [])
-    assert.equal(secondOutcome.reused.length, 13)
+    assert.equal(secondOutcome.reused.length, packages.length + 1)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -246,7 +246,7 @@ test('syncGitcodeRelease rejects insecure upload URLs and incomplete directories
       notes: '# Notes',
       token: 'test-token',
       fetchImpl: async () => Response.json({}),
-    }), /13 release files/)
+    }), new RegExp(`${names.length} release files`))
 
     await symlink(path.join(dir, names[1]), path.join(dir, names[0])).catch(() => {})
   } finally {

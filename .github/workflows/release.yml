@@ -49,12 +49,6 @@ jobs:
           - runner: windows-2025
             target: win-x64
             command: package:win
-          - runner: macos-15-intel
-            target: mac-x64
-            command: package:mac
-          - runner: macos-15
-            target: mac-arm64
-            command: package:mac
           - runner: ubuntu-22.04
             target: linux-x64
             command: package:linux

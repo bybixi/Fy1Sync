@@ -9,8 +9,6 @@ export const GITCODE_REPO = 'https://gitcode.com/Fy1ng/Fy1Sync'
 export const README_DIRECT_DOWNLOAD_SUFFIXES = [
   'win-x64-nsis.exe',
   'win-x64-portable.zip',
-  'mac-arm64.dmg',
-  'mac-x64.dmg',
 ]
 
 export function validateReleaseVersion(version) {
@@ -25,7 +23,6 @@ export function expectedReleasePackages(version) {
   return [
     `Fy1Sync-${version}-win-x64-nsis.exe`,
     `Fy1Sync-${version}-win-x64-portable.zip`,
-    ...['x64', 'arm64'].flatMap(arch => ['dmg', 'zip'].map(ext => `Fy1Sync-${version}-mac-${arch}.${ext}`)),
     ...['x64', 'arm64'].flatMap(arch => ['deb', 'AppImage', 'tar.gz'].map(ext => `Fy1Sync-${version}-linux-${arch}.${ext}`)),
   ].sort()
 }
@@ -101,10 +98,6 @@ export function renderReleaseNotes({ version, rawNotes }) {
   const link = suffix => releaseAssetUrls(version, `Fy1Sync-${version}-${suffix}`)
   const winExe = link('win-x64-nsis.exe')
   const winZip = link('win-x64-portable.zip')
-  const macArmDmg = link('mac-arm64.dmg')
-  const macArmZip = link('mac-arm64.zip')
-  const macX64Dmg = link('mac-x64.dmg')
-  const macX64Zip = link('mac-x64.zip')
   const linuxX64Deb = link('linux-x64.deb')
   const linuxX64AppImage = link('linux-x64.AppImage')
   const linuxX64Tar = link('linux-x64.tar.gz')
@@ -117,8 +110,6 @@ export function renderReleaseNotes({ version, rawNotes }) {
     badgeButton('Windows 安装版', '.exe 直链下载', '6fd3a8', winExe.github, `下载 Windows x64 安装包 Fy1Sync-${version}-win-x64-nsis.exe`),
     badgeButton('Windows 国内下载', 'GitCode 镜像', '6fd3a8', winExe.gitcode, '从 GitCode 国内镜像下载 Windows 安装包'),
     badgeButton('Windows 免安装', '.zip 便携版', 'f3f0ea', winZip.github, `下载 Windows x64 便携包 Fy1Sync-${version}-win-x64-portable.zip`),
-    badgeButton('macOS Apple 芯片', '.dmg 安装包', 'f3f0ea', macArmDmg.github, `下载 macOS arm64 安装包 Fy1Sync-${version}-mac-arm64.dmg`),
-    badgeButton('macOS Intel', '.dmg 安装包', 'f3f0ea', macX64Dmg.github, `下载 macOS x64 安装包 Fy1Sync-${version}-mac-x64.dmg`),
     badgeButton('Linux x64', '.deb / .AppImage', 'f3f0ea', linuxX64Deb.github, `下载 Linux x64 安装包 Fy1Sync-${version}-linux-x64.deb`),
   ].join('\n  ')
 
@@ -137,8 +128,6 @@ export function renderReleaseNotes({ version, rawNotes }) {
 | 系统 | 推荐安装包 | 免安装便携包 |
 | --- | --- | --- |
 | **Windows 10/11 (x64)** | **[win-x64-nsis.exe](${winExe.github})** · [国内下载](${winExe.gitcode}) | [win-x64-portable.zip](${winZip.github}) · [国内下载](${winZip.gitcode}) |
-| **macOS 13+ (Apple 芯片)** | [mac-arm64.dmg](${macArmDmg.github}) · [国内下载](${macArmDmg.gitcode}) | [mac-arm64.zip](${macArmZip.github}) · [国内下载](${macArmZip.gitcode}) |
-| **macOS 13+ (Intel)** | [mac-x64.dmg](${macX64Dmg.github}) · [国内下载](${macX64Dmg.gitcode}) | [mac-x64.zip](${macX64Zip.github}) · [国内下载](${macX64Zip.gitcode}) |
 | **Linux (x64)** | [linux-x64.deb](${linuxX64Deb.github}) · [国内下载](${linuxX64Deb.gitcode}) | [AppImage](${linuxX64AppImage.github}) ([国内](${linuxX64AppImage.gitcode})) · [tar.gz](${linuxX64Tar.github}) ([国内](${linuxX64Tar.gitcode})) |
 | **Linux (arm64)** | [linux-arm64.deb](${linuxArmDeb.github}) · [国内下载](${linuxArmDeb.gitcode}) | [AppImage](${linuxArmAppImage.github}) ([国内](${linuxArmAppImage.gitcode})) · [tar.gz](${linuxArmTar.github}) ([国内](${linuxArmTar.gitcode})) |
 

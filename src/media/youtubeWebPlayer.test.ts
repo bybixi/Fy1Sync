@@ -322,6 +322,152 @@ describe('VirtualVideoElement', () => {
     video.applySnapshot(makeSnapshot({ muted: false }))
     expect(video.muted).toBe(false)
   })
+
+  it('interpolates currentTime monotonically across 250ms IPC cadence for 100ms settlePlayback polling', () => {
+    let clock = 1000
+    const video = new VirtualVideoElement({
+      currentSrc: 'https://www.youtube.com/watch?v=abc123XYZ09',
+      sendCommand: () => {},
+      now: () => clock,
+    })
+
+    // First playable snapshot at live edge establishes baseline without extrapolating prematurely.
+    video.applySnapshot(makeSnapshot({
+      currentTime: 1240.0,
+      liveEdge: 1240.0,
+      seekable: [[0, 1240.0]],
+      buffered: [[1230, 1244.0]],
+    }))
+    expect(video.currentTime).toBe(1240.0)
+
+    // Second advancing snapshot (250ms later) proves playback is advancing and unlocks interpolation.
+    clock += 250
+    video.applySnapshot(makeSnapshot({
+      currentTime: 1240.25,
+      liveEdge: 1240.25,
+      seekable: [[0, 1240.25]],
+      buffered: [[1230, 1244.25]],
+    }), 'timeupdate')
+
+    // Simulate AutoSync.settlePlayback polling every 100ms while guest IPC only ticks every 250ms
+    // (including a 15ms IPC arrival jitter on the 500ms tick).
+    let prev = video.currentTime
+    const deltas: number[] = []
+    for (let step = 1; step <= 6; step += 1) {
+      clock += 100
+      if (step === 3) {
+        // 300ms elapsed since t=1250; guest reports 285ms advance (15ms IPC transit jitter).
+        video.applySnapshot(makeSnapshot({
+          currentTime: 1240.535,
+          liveEdge: 1240.535,
+          seekable: [[0, 1240.535]],
+          buffered: [[1230, 1244.535]],
+        }), 'timeupdate')
+      } else if (step === 5) {
+        video.applySnapshot(makeSnapshot({
+          currentTime: 1240.75,
+          liveEdge: 1240.75,
+          seekable: [[0, 1240.75]],
+          buffered: [[1230, 1244.75]],
+        }), 'timeupdate')
+      }
+      const next = video.currentTime
+      const delta = next - prev
+      deltas.push(delta)
+      // Must pass settlePlayback's [0.025, 0.25] band on every single 100ms tick without stepping backward.
+      expect(delta).toBeGreaterThanOrEqual(0.025)
+      expect(delta).toBeLessThanOrEqual(0.25)
+      prev = next
+    }
+    expect(deltas).toHaveLength(6)
+  })
+
+  it('freezes interpolation at the 0.6s cap, on unchanged polls (>=350ms), on stall/pause events, and at VOD duration', () => {
+    let clock = 2000
+    const video = new VirtualVideoElement({
+      currentSrc: 'https://www.youtube.com/watch?v=abc123XYZ09',
+      sendCommand: () => {},
+      now: () => clock,
+    })
+
+    // Unlock interpolation with two advancing snapshots.
+    video.applySnapshot(makeSnapshot({ currentTime: 100.0, liveEdge: 150, seekable: [[0, 150]] }))
+    clock += 250
+    video.applySnapshot(makeSnapshot({ currentTime: 100.25, liveEdge: 150, seekable: [[0, 150]] }), 'timeupdate')
+
+    // 1. Cap at +0.6s when no new snapshots arrive.
+    clock += 500
+    expect(video.currentTime).toBeCloseTo(100.75, 5)
+    clock += 200 // total +700ms since anchor
+    expect(video.currentTime).toBeCloseTo(100.85, 5)
+    clock += 300 // total +1000ms -> still capped at +0.6s (delta === 0)
+    expect(video.currentTime).toBeCloseTo(100.85, 5)
+
+    // 2. Unchanged snapshot after >= 350ms freezes immediately.
+    video.applySnapshot(makeSnapshot({ currentTime: 100.25, liveEdge: 150, seekable: [[0, 150]] }))
+    expect(video.currentTime).toBe(100.25)
+    clock += 200
+    expect(video.currentTime).toBe(100.25)
+
+    // 3. Re-advance, then `waiting` event freezes immediately.
+    clock += 100
+    video.applySnapshot(makeSnapshot({ currentTime: 100.6, liveEdge: 150, seekable: [[0, 150]] }), 'timeupdate')
+    clock += 100
+    expect(video.currentTime).toBeCloseTo(100.7, 5)
+    video.applySnapshot(makeSnapshot({ currentTime: 100.7, readyState: 2, liveEdge: 150, seekable: [[0, 150]] }), 'waiting')
+    clock += 200
+    expect(video.currentTime).toBe(100.7)
+
+    // 4. VOD clamps strictly to duration.
+    video.applySnapshot(makeSnapshot({
+      isLive: false,
+      liveEdge: null,
+      duration: 200,
+      currentTime: 199.6,
+      readyState: 4,
+      seekable: [[0, 200]],
+    }))
+    clock += 200
+    video.applySnapshot(makeSnapshot({
+      isLive: false,
+      liveEdge: null,
+      duration: 200,
+      currentTime: 199.8,
+      readyState: 4,
+      seekable: [[0, 200]],
+    }), 'timeupdate')
+    clock += 400
+    expect(video.currentTime).toBe(200)
+  })
+
+  it('auto-clears stale pre-seek guard after 1200ms so ignored/clamped seeks never wedge seeking=true', () => {
+    let clock = 5000
+    const video = new VirtualVideoElement({
+      currentSrc: 'https://www.youtube.com/watch?v=abc123XYZ09',
+      sendCommand: () => {},
+      now: () => clock,
+    })
+    video.applySnapshot(makeSnapshot({ currentTime: 120, seeking: false }))
+
+    let seekedCount = 0
+    video.addEventListener('seeked', () => { seekedCount += 1 })
+
+    video.currentTime = 80
+    expect(video.seeking).toBe(true)
+
+    // Within 1200ms: stale snapshot at 120.2 does NOT settle early.
+    clock += 600
+    video.applySnapshot(makeSnapshot({ currentTime: 120.2, seeking: false }), 'timeupdate')
+    expect(video.seeking).toBe(true)
+    expect(seekedCount).toBe(0)
+
+    // Past 1200ms: guard expires so an ignored DVR seek does not wedge seeking=true forever.
+    clock += 700
+    video.applySnapshot(makeSnapshot({ currentTime: 120.9, seeking: false }), 'timeupdate')
+    expect(video.seeking).toBe(false)
+    expect(video.currentTime).toBe(120.9)
+    expect(seekedCount).toBe(1)
+  })
 })
 
 describe('YouTubeWebPlayerAttachment', () => {
@@ -419,6 +565,10 @@ describe('YouTubeWebPlayerAttachment', () => {
     expect(frames[0]!.mediaTime).toBe(121.5)
     expect(frames[0]!.wallTime).toBe(5000)
     expect(frames[1]!.wallTime).toBe(5066)
+    // Frame payloads also advance the virtual clock anchor smoothly (~15 Hz).
+    expect(attachment.video.currentTime).toBeCloseTo(121.566, 3)
+    clock += 100
+    expect(attachment.video.currentTime).toBeCloseTo(121.666, 3)
 
     // Ignore ERR_ABORTED (-3) and subframe failures; report main-frame failure and render-process-gone.
     webview.emitDidFailLoad({ errorCode: -3, isMainFrame: true })
@@ -785,5 +935,24 @@ describe('MediaEngine youtube-web integration', () => {
     await flush()
     expect(engine.getState().official.status).toBe('ready')
     expect(engine.getState().official.currentTime).toBe(7)
+  })
+
+  it('resets VirtualVideoElement pending seek when MediaEngine.seekDetailed times out', async () => {
+    vi.useFakeTimers()
+    const engine = makeEngine({ seekTimeoutMs: 120 })
+    await engine.load('official', youtubeWebDescriptor())
+    const webview = createMockWebview()
+    engine.attachWebviewElement('official', webview)
+    webview.emitDomReady()
+    webview.emitGuestMessage({ type: 'ready', state: makeSnapshot({ currentTime: 120, seeking: false }) })
+
+    const pending = engine.seekDetailed('official', 90)
+    expect(engine.controlTarget('official').seeking).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(150)
+    const outcome = await pending
+    expect(outcome).toMatchObject({ ok: false, settled: false, reason: 'timeout' })
+    expect(engine.controlTarget('official').seeking).toBe(false)
+    expect(engine.getState().official.seeking).toBe(false)
   })
 })

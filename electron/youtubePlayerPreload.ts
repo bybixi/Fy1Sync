@@ -60,6 +60,15 @@ interface MainWorldPlayabilityStatus {
   subreason?: string
 }
 
+export interface MainWorldProgressState {
+  current?: number
+  offset?: number
+  seekableStart?: number
+  seekableEnd?: number
+  allowSeeking?: boolean
+  isAtLiveHead?: boolean
+}
+
 interface MainWorldPlayerInfo {
   hasPlayer: boolean
   duration: number
@@ -67,6 +76,7 @@ interface MainWorldPlayerInfo {
   adPlaying: boolean
   qualityId: string
   availableQualities: YouTubeWebQualityItem[]
+  progressState?: MainWorldProgressState | null
   videoId?: string
   title?: string
   author?: string
@@ -74,6 +84,113 @@ interface MainWorldPlayerInfo {
   playabilityStatus?: MainWorldPlayabilityStatus | null
   videoErrorCode?: string
   domErrorText?: string
+}
+
+export interface LiveTimelineComputationInput {
+  isLive: boolean
+  currentTime: number
+  videoSeekable: Array<[number, number]>
+  progressState?: MainWorldProgressState | null
+}
+
+export interface LiveTimelineComputationResult {
+  liveEdge: number | null
+  seekable: Array<[number, number]>
+}
+
+export function computeLiveTimelineState(
+  input: LiveTimelineComputationInput,
+): LiveTimelineComputationResult {
+  if (!input.isLive) {
+    return {
+      liveEdge: null,
+      seekable: input.videoSeekable,
+    }
+  }
+  const safeCurrentTime = Number.isFinite(input.currentTime) && input.currentTime > 0
+    ? input.currentTime
+    : 0
+  const ps = input.progressState
+  const hasValidPs = Boolean(
+    ps
+    && typeof ps.seekableEnd === 'number'
+    && Number.isFinite(ps.seekableEnd)
+    && typeof ps.offset === 'number'
+    && Number.isFinite(ps.offset)
+    && (ps.seekableEnd > 0 || safeCurrentTime > 0),
+  )
+  if (hasValidPs && ps) {
+    const offset = ps.offset!
+    const rawLiveEdge = Math.max(0, ps.seekableEnd! - offset)
+    const liveEdge = Math.max(rawLiveEdge, safeCurrentTime)
+    if (ps.allowSeeking === false) {
+      const anchor = safeCurrentTime > 0 ? safeCurrentTime : liveEdge
+      return {
+        liveEdge,
+        seekable: [[anchor, anchor]],
+      }
+    }
+    const rawStart = typeof ps.seekableStart === 'number' && Number.isFinite(ps.seekableStart)
+      ? Math.max(0, ps.seekableStart - offset)
+      : 0
+    const start = Math.min(rawStart, liveEdge)
+    return {
+      liveEdge,
+      seekable: [[start, liveEdge]],
+    }
+  }
+  // Never trust YouTube's padded mp.getDuration() or video.seekable[0][1] on live streams.
+  if (safeCurrentTime > 0) {
+    return {
+      liveEdge: safeCurrentTime,
+      seekable: [[0, safeCurrentTime]],
+    }
+  }
+  return {
+    liveEdge: null,
+    seekable: [],
+  }
+}
+
+export interface YouTubeSeekTargetResult {
+  allowed: boolean
+  streamTarget: number | null
+}
+
+export function computeYouTubeSeekTarget(
+  target: number,
+  isLive: boolean,
+  progressState?: MainWorldProgressState | null,
+): YouTubeSeekTargetResult {
+  if (!Number.isFinite(target)) {
+    return { allowed: false, streamTarget: null }
+  }
+  if (!isLive) {
+    return { allowed: true, streamTarget: Math.max(0, target) }
+  }
+  if (progressState?.allowSeeking === false) {
+    return { allowed: false, streamTarget: null }
+  }
+  if (
+    progressState
+    && typeof progressState.offset === 'number'
+    && Number.isFinite(progressState.offset)
+  ) {
+    let streamTarget = target + progressState.offset
+    if (
+      typeof progressState.seekableStart === 'number'
+      && Number.isFinite(progressState.seekableStart)
+      && typeof progressState.seekableEnd === 'number'
+      && Number.isFinite(progressState.seekableEnd)
+      && progressState.seekableEnd >= progressState.seekableStart
+    ) {
+      streamTarget = Math.min(progressState.seekableEnd, Math.max(progressState.seekableStart, streamTarget))
+    } else {
+      streamTarget = Math.max(0, streamTarget)
+    }
+    return { allowed: true, streamTarget }
+  }
+  return { allowed: true, streamTarget: Math.max(0, target) }
 }
 
 export interface YouTubePlayabilityInput {
@@ -192,6 +309,38 @@ const MAIN_WORLD_SHIM = `
     } catch {}
     return '';
   }
+  function readProgressState(player) {
+    try {
+      if (!player || typeof player.getProgressState !== 'function') return null;
+      const raw = player.getProgressState();
+      if (!raw || typeof raw !== 'object') return null;
+      const current = Number(raw.current);
+      const offset = Number(raw.offset);
+      const seekableStart = Number(raw.seekableStart);
+      const seekableEnd = Number(raw.seekableEnd);
+      return {
+        ...(Number.isFinite(current) ? { current } : {}),
+        ...(Number.isFinite(offset) ? { offset } : {}),
+        ...(Number.isFinite(seekableStart) ? { seekableStart } : {}),
+        ...(Number.isFinite(seekableEnd) ? { seekableEnd } : {}),
+        ...(typeof raw.allowSeeking === 'boolean' ? { allowSeeking: raw.allowSeeking } : {}),
+        ...(typeof raw.isAtLiveHead === 'boolean' ? { isAtLiveHead: raw.isAtLiveHead } : {}),
+      };
+    } catch {}
+    return null;
+  }
+  function detectIsLive(player, videoData) {
+    let vd = videoData;
+    if (!vd) {
+      try { vd = (player && typeof player.getVideoData === 'function' ? player.getVideoData() : {}) || {}; } catch { vd = {}; }
+    }
+    if (Boolean(vd && vd.isLive)) return true;
+    try {
+      const liveBadge = document.querySelector('.ytp-live, .ytp-live-badge');
+      if (liveBadge && liveBadge.offsetParent !== null) return true;
+    } catch {}
+    return false;
+  }
   function dismissInterruptions() {
     try {
       const skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
@@ -231,13 +380,8 @@ const MAIN_WORLD_SHIM = `
         adPlaying = player.classList.contains('ad-showing')
           || (typeof player.getAdState === 'function' && player.getAdState() === 1);
       } catch {}
-      let isLive = Boolean(videoData && videoData.isLive);
-      try {
-        if (!isLive && typeof player.getVideoData === 'function') {
-          const liveBadge = document.querySelector('.ytp-live, .ytp-live-badge');
-          if (liveBadge && liveBadge.offsetParent !== null) isLive = true;
-        }
-      } catch {}
+      const isLive = detectIsLive(player, videoData);
+      const progressState = readProgressState(player);
       let qualityId = 'auto';
       try {
         const q = player.getPlaybackQuality && player.getPlaybackQuality();
@@ -276,6 +420,7 @@ const MAIN_WORLD_SHIM = `
         adPlaying,
         qualityId,
         availableQualities,
+        ...(progressState ? { progressState } : {}),
         ...(typeof videoData.video_id === 'string' && videoData.video_id ? { videoId: videoData.video_id } : {}),
         ...(typeof videoData.title === 'string' && videoData.title ? { title: videoData.title } : {}),
         ...(typeof videoData.author === 'string' && videoData.author ? { author: videoData.author } : {}),
@@ -295,15 +440,41 @@ const MAIN_WORLD_SHIM = `
     },
     seekTo(target) {
       const p = getPlayer();
-      if (p && typeof p.seekTo === 'function' && Number.isFinite(target)) {
-        p.seekTo(Math.max(0, target), true);
-        return true;
+      if (!p || typeof p.seekTo !== 'function' || !Number.isFinite(target)) return false;
+      const isLive = detectIsLive(p);
+      const ps = readProgressState(p);
+      if (isLive && ps && ps.allowSeeking === false) return false;
+      let streamTarget = Math.max(0, target);
+      if (isLive && ps && Number.isFinite(ps.offset)) {
+        streamTarget = target + ps.offset;
+        if (
+          Number.isFinite(ps.seekableStart)
+          && Number.isFinite(ps.seekableEnd)
+          && ps.seekableEnd >= ps.seekableStart
+        ) {
+          streamTarget = Math.min(ps.seekableEnd, Math.max(ps.seekableStart, streamTarget));
+        } else {
+          streamTarget = Math.max(0, streamTarget);
+        }
       }
-      return false;
+      p.seekTo(streamTarget, true);
+      return true;
     },
     seekLive() {
       const p = getPlayer();
-      if (p && typeof p.seekTo === 'function' && typeof p.getDuration === 'function') {
+      if (!p) return false;
+      if (typeof p.seekToLiveHead === 'function') {
+        try {
+          p.seekToLiveHead();
+          return true;
+        } catch {}
+      }
+      const ps = readProgressState(p);
+      if (typeof p.seekTo === 'function' && ps && Number.isFinite(ps.seekableEnd) && ps.seekableEnd > 0) {
+        p.seekTo(ps.seekableEnd, true);
+        return true;
+      }
+      if (typeof p.seekTo === 'function' && typeof p.getDuration === 'function') {
         const dur = Number(p.getDuration());
         if (Number.isFinite(dur) && dur > 0) {
           p.seekTo(dur, true);
@@ -339,6 +510,8 @@ const MAIN_WORLD_SHIM = `
   return true;
 })();
 `
+
+export const YOUTUBE_MAIN_WORLD_SHIM = MAIN_WORLD_SHIM
 
 function sendToHost(message: YouTubeGuestToHostMessage): void {
   try {
@@ -409,19 +582,21 @@ let sampleMode: 'rvfc' | 'raf' | null = null
 
 function buildSnapshot(video: HTMLVideoElement | null): YouTubeWebPlayerStateSnapshot {
   const buffered = video ? readRanges(video.buffered) : []
-  const seekable = video ? readRanges(video.seekable) : []
+  const videoSeekable = video ? readRanges(video.seekable) : []
+  const currentTime = video && Number.isFinite(video.currentTime) ? video.currentTime : 0
   const rawDuration = video && Number.isFinite(video.duration) && video.duration > 0
     ? video.duration
     : cachedInfo.duration
-  const liveEdge = cachedInfo.isLive
-    ? (Number.isFinite(cachedInfo.duration) && cachedInfo.duration > 0
-      ? cachedInfo.duration
-      : (seekable.length ? seekable[seekable.length - 1]![1] : null))
-    : null
-  const isLive = cachedInfo.isLive || (video !== null && !Number.isFinite(video.duration) && seekable.length > 0)
+  const isLive = cachedInfo.isLive || (video !== null && !Number.isFinite(video.duration) && videoSeekable.length > 0)
+  const timeline = computeLiveTimelineState({
+    isLive,
+    currentTime,
+    videoSeekable,
+    progressState: cachedInfo.progressState,
+  })
   const playbackQuality = video?.getVideoPlaybackQuality?.()
   return {
-    currentTime: video && Number.isFinite(video.currentTime) ? video.currentTime : 0,
+    currentTime,
     duration: isLive ? Number.POSITIVE_INFINITY : (Number.isFinite(rawDuration) ? rawDuration : 0),
     paused: video ? video.paused : true,
     seeking: video ? video.seeking : false,
@@ -433,11 +608,9 @@ function buildSnapshot(video: HTMLVideoElement | null): YouTubeWebPlayerStateSna
     videoWidth: video ? video.videoWidth : 0,
     videoHeight: video ? video.videoHeight : 0,
     buffered,
-    seekable: seekable.length
-      ? seekable
-      : (liveEdge !== null && liveEdge > 0 ? [[Math.max(0, liveEdge - 14400), liveEdge]] : []),
+    seekable: timeline.seekable,
     isLive,
-    liveEdge,
+    liveEdge: timeline.liveEdge,
     adPlaying: cachedInfo.adPlaying,
     qualityId: cachedInfo.qualityId,
     availableQualities: cachedInfo.availableQualities,
@@ -596,7 +769,16 @@ function bindVideo(video: HTMLVideoElement): void {
       if (type === 'ratechange') {
         const now = performance.now()
         if (Math.abs(desiredRate - 1) > 1e-3 && Math.abs(video.playbackRate - desiredRate) > 1e-3 && now >= rateGuardCooldownUntil) {
-          const nearLiveEdge = cachedInfo.isLive && cachedInfo.duration > 0 && video.currentTime >= cachedInfo.duration - 1.5
+          const timeline = computeLiveTimelineState({
+            isLive: cachedInfo.isLive,
+            currentTime: video.currentTime,
+            videoSeekable: readRanges(video.seekable),
+            progressState: cachedInfo.progressState,
+          })
+          const nearLiveEdge = cachedInfo.isLive && (
+            cachedInfo.progressState?.isAtLiveHead === true
+            || (timeline.liveEdge !== null && timeline.liveEdge > 0 && video.currentTime >= timeline.liveEdge - 1.5)
+          )
           if (!(desiredRate > 1 && nearLiveEdge)) {
             rateGuardCooldownUntil = now + 250
             try { video.playbackRate = desiredRate } catch { /* ignore */ }
@@ -665,76 +847,164 @@ async function pollPlayer(): Promise<void> {
   }
 }
 
-async function handleHostCommand(command: YouTubeHostToGuestMessage): Promise<void> {
-  if (!command || typeof command !== 'object') return
-  switch (command.type) {
-    case 'play':
-      await callMainWorld('window.__fy1YtBridge.play()')
-      if (activeVideo && activeVideo.paused) {
-        await activeVideo.play().catch(() => {})
+export interface YouTubeCommandVideoLike {
+  paused: boolean
+  currentTime: number
+  duration: number
+  volume: number
+  muted: boolean
+  playbackRate: number
+  play(): Promise<void>
+  pause(): void
+}
+
+export interface YouTubeCommandRunnerDeps {
+  callMainWorld: <T>(expression: string) => Promise<T | null>
+  getActiveVideo: () => YouTubeCommandVideoLike | null
+  isLiveStream: () => boolean
+  setDesiredVolume: (volume: number) => void
+  setDesiredMuted: (muted: boolean) => void
+  setDesiredRate: (rate: number) => void
+  setFrameSampling: (config: { enabled: boolean; maxWidth: number; intervalMs: number }) => void
+  captureFullFrame: (requestId: number, maxWidth: number) => void
+  refreshState: () => Promise<void>
+  emitSnapshot: () => Promise<void>
+}
+
+export function createYouTubeCommandRunner(deps: YouTubeCommandRunnerDeps): {
+  enqueue: (command: YouTubeHostToGuestMessage) => Promise<void>
+} {
+  let commandQueue: Promise<void> = Promise.resolve()
+
+  async function execute(command: YouTubeHostToGuestMessage): Promise<void> {
+    if (!command || typeof command !== 'object') return
+    switch (command.type) {
+      case 'play': {
+        await deps.callMainWorld('window.__fy1YtBridge.play()')
+        const video = deps.getActiveVideo()
+        if (video && video.paused) {
+          await video.play().catch(() => {})
+        }
+        await deps.emitSnapshot()
+        break
       }
-      break
-    case 'pause':
-      await callMainWorld('window.__fy1YtBridge.pause()')
-      activeVideo?.pause()
-      break
-    case 'seek': {
-      const target = Number(command.target)
-      if (!Number.isFinite(target)) break
-      const handled = await callMainWorld<boolean>(`window.__fy1YtBridge.seekTo(${target})`)
-      if (!handled && activeVideo) {
-        try { activeVideo.currentTime = Math.max(0, target) } catch { /* ignore */ }
+      case 'pause':
+        await deps.callMainWorld('window.__fy1YtBridge.pause()')
+        deps.getActiveVideo()?.pause()
+        await deps.emitSnapshot()
+        break
+      case 'seek': {
+        const target = Number(command.target)
+        if (!Number.isFinite(target)) break
+        const handled = await deps.callMainWorld<boolean>(`window.__fy1YtBridge.seekTo(${target})`)
+        const video = deps.getActiveVideo()
+        const isLive = deps.isLiveStream() || (video !== null && !Number.isFinite(video.duration))
+        // Never assign video.currentTime directly on live streams: YouTube MSE stalls permanently
+        // when seeking outside the small buffered window without movie_player.seekTo.
+        if (!handled && !isLive && video) {
+          try { video.currentTime = Math.max(0, target) } catch { /* ignore */ }
+        }
+        await deps.emitSnapshot()
+        break
       }
-      break
+      case 'seek-live':
+        await deps.callMainWorld('window.__fy1YtBridge.seekLive()')
+        await deps.emitSnapshot()
+        break
+      case 'set-volume': {
+        const volume = Math.min(1, Math.max(0, Number(command.volume)))
+        if (!Number.isFinite(volume)) break
+        deps.setDesiredVolume(volume)
+        const video = deps.getActiveVideo()
+        if (video) video.volume = volume
+        await deps.callMainWorld(`window.__fy1YtBridge.setVolume(${volume})`)
+        break
+      }
+      case 'set-muted': {
+        const muted = Boolean(command.muted)
+        deps.setDesiredMuted(muted)
+        const video = deps.getActiveVideo()
+        if (video) video.muted = muted
+        await deps.callMainWorld(`window.__fy1YtBridge.setMuted(${muted ? 'true' : 'false'})`)
+        break
+      }
+      case 'set-rate': {
+        const rate = Math.min(2, Math.max(0.25, Number(command.rate)))
+        if (!Number.isFinite(rate)) break
+        deps.setDesiredRate(rate)
+        const video = deps.getActiveVideo()
+        if (video) {
+          try { video.playbackRate = rate } catch { /* ignore */ }
+        }
+        await deps.emitSnapshot()
+        break
+      }
+      case 'set-quality': {
+        const qualityId = typeof command.qualityId === 'string' ? command.qualityId : 'auto'
+        if (/^[a-z0-9_-]{1,24}$/i.test(qualityId)) {
+          await deps.callMainWorld(`window.__fy1YtBridge.setQuality(${JSON.stringify(qualityId)})`)
+        }
+        break
+      }
+      case 'set-frame-sampling':
+        deps.setFrameSampling({
+          enabled: Boolean(command.enabled),
+          maxWidth: Math.max(32, Math.min(256, Number(command.maxWidth) || 128)),
+          intervalMs: Math.max(33, Math.min(1000, Number(command.intervalMs) || 66)),
+        })
+        break
+      case 'capture-frame':
+        deps.captureFullFrame(Number(command.requestId) || 0, Number(command.maxWidth) || 3840)
+        break
+      case 'request-state':
+        await deps.refreshState()
+        break
     }
-    case 'seek-live':
-      await callMainWorld('window.__fy1YtBridge.seekLive()')
-      break
-    case 'set-volume': {
-      const volume = Math.min(1, Math.max(0, Number(command.volume)))
-      if (!Number.isFinite(volume)) break
-      desiredVolume = volume
-      if (activeVideo) activeVideo.volume = volume
-      await callMainWorld(`window.__fy1YtBridge.setVolume(${volume})`)
-      break
-    }
-    case 'set-muted':
-      desiredMuted = Boolean(command.muted)
-      if (activeVideo) activeVideo.muted = desiredMuted
-      await callMainWorld(`window.__fy1YtBridge.setMuted(${desiredMuted ? 'true' : 'false'})`)
-      break
-    case 'set-rate': {
-      const rate = Math.min(2, Math.max(0.25, Number(command.rate)))
-      if (!Number.isFinite(rate)) break
-      desiredRate = rate
-      if (activeVideo) {
-        try { activeVideo.playbackRate = rate } catch { /* ignore */ }
-      }
-      break
-    }
-    case 'set-quality': {
-      const qualityId = typeof command.qualityId === 'string' ? command.qualityId : 'auto'
-      if (/^[a-z0-9_-]{1,24}$/i.test(qualityId)) {
-        await callMainWorld(`window.__fy1YtBridge.setQuality(${JSON.stringify(qualityId)})`)
-      }
-      break
-    }
-    case 'set-frame-sampling':
-      frameSampling = {
-        enabled: Boolean(command.enabled),
-        maxWidth: Math.max(32, Math.min(256, Number(command.maxWidth) || 128)),
-        intervalMs: Math.max(33, Math.min(1000, Number(command.intervalMs) || 66)),
-      }
-      if (frameSampling.enabled) startFrameSamplingLoop()
-      else stopFrameSamplingLoop()
-      break
-    case 'capture-frame':
-      captureFullFrame(Number(command.requestId) || 0, Number(command.maxWidth) || 3840)
-      break
-    case 'request-state':
-      await pollPlayer()
-      break
   }
+
+  return {
+    enqueue(command: YouTubeHostToGuestMessage): Promise<void> {
+      const next = commandQueue.then(() => execute(command))
+      commandQueue = next.catch(() => {})
+      return next
+    },
+  }
+}
+
+async function emitImmediateSnapshot(): Promise<void> {
+  const info = await callMainWorld<MainWorldPlayerInfo>('window.__fy1YtBridge.readInfo()')
+  if (info) {
+    cachedInfo = info
+  }
+  if (!activeVideo) return
+  const state = buildSnapshot(activeVideo)
+  if (!readySent && isYouTubeVideoMetadataReady(activeVideo)) {
+    readySent = true
+    sendToHost({ type: 'ready', state })
+  } else if (readySent || activeVideo.readyState >= 1) {
+    sendToHost({ type: 'state', state })
+  }
+}
+
+const commandRunner = createYouTubeCommandRunner({
+  callMainWorld,
+  getActiveVideo: () => activeVideo,
+  isLiveStream: () => cachedInfo.isLive,
+  setDesiredVolume: volume => { desiredVolume = volume },
+  setDesiredMuted: muted => { desiredMuted = muted },
+  setDesiredRate: rate => { desiredRate = rate },
+  setFrameSampling: config => {
+    frameSampling = config
+    if (frameSampling.enabled) startFrameSamplingLoop()
+    else stopFrameSamplingLoop()
+  },
+  captureFullFrame,
+  refreshState: pollPlayer,
+  emitSnapshot: emitImmediateSnapshot,
+})
+
+function handleHostCommand(command: YouTubeHostToGuestMessage): Promise<void> {
+  return commandRunner.enqueue(command)
 }
 
 function bootstrap(): void {

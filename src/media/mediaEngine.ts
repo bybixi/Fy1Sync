@@ -1287,6 +1287,8 @@ export class MediaEngine {
       const timer = setTimeout(() => {
         runtime.pendingSeek = null
         runtime.hadUnsettledSeek = true
+        runtime.webAttachment?.video.resetPendingSeek()
+        this.readElement(role)
         finish({
           ok: false,
           dispatched: true,
@@ -1314,6 +1316,7 @@ export class MediaEngine {
         element.currentTime = clamped
       } catch {
         runtime.pendingSeek = null
+        runtime.webAttachment?.video.resetPendingSeek()
         clearTimeout(timer)
         resolve(refused(generation))
       }
@@ -1348,6 +1351,9 @@ export class MediaEngine {
     if (!runtime || !pending) return
     runtime.pendingSeek = null
     if (overrideReason) {
+      if (overrideReason === 'aborted') {
+        runtime.webAttachment?.video.resetPendingSeek()
+      }
       pending.settle({
         ok: false,
         dispatched: true,

@@ -4964,13 +4964,15 @@ export class Session {
       return { synced: false, unclean: false, plannedCount: 0 }
     }
     const plannedRoleSet = new Set(planned.map(entry => entry.role))
-    // Hold playing elements paused across concurrent seeks so neither stream naturally
+    // Hold playing native elements paused across concurrent seeks so neither stream naturally
     // advances while its sibling is settling, matching `navigateLinkedPlayback`.
+    // Skip pausing `youtube-web` roles: guest pause/play IPC is asynchronous and pausing a
+    // YouTube web player triggers buffering hiccups and transient `paused: true` states.
     const held = SOURCE_ROLES.map(candidate => ({
       role: candidate,
       video: this.engine.controlTarget(candidate),
       generation: this.sourceGeneration[candidate],
-    })).filter(item => !item.video.paused)
+    })).filter(item => !item.video.paused && !this.engine.isWebPlayer(item.role))
     const heldRoles = new Set<SourceRole>(held.map(item => item.role))
     for (const item of held) {
       try { item.video.pause() } catch { /* ignore detached */ }
@@ -5489,9 +5491,12 @@ export class Session {
   ): Promise<MediaSeekOutcome> {
     const capture = this.captureSeekMovement(role, meta?.absorbedLiveLag ?? 0)
     const intent = this.playbackIntentRevision
+    // Skip pausing `youtube-web` roles during holdPair: YouTube web player handles seeks
+    // directly while playing, whereas pause -> seek -> play IPC adds buffering hiccups and
+    // transient `paused: true` states during Auto-Sync verification.
     const held = holdPair ? SOURCE_ROLES.map(candidate => ({ role: candidate,
       video: this.engine.controlTarget(candidate), generation: this.sourceGeneration[candidate] }))
-      .filter(item => !item.video.paused) : []
+      .filter(item => !item.video.paused && !this.engine.isWebPlayer(item.role)) : []
     for (const item of held) item.video.pause()
     let settledOutcome: MediaSeekOutcome | null = null
     let operation: Promise<MediaSeekOutcome>

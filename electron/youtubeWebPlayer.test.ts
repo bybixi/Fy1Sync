@@ -22,7 +22,11 @@ import {
   youtubeProxyConfigFromMedia,
 } from './youtubeWebPlayer'
 import {
+  YOUTUBE_MAIN_WORLD_SHIM,
   classifyYouTubePlayabilityError,
+  computeLiveTimelineState,
+  computeYouTubeSeekTarget,
+  createYouTubeCommandRunner,
   isYouTubeVideoMetadataReady,
 } from './youtubePlayerPreload'
 import { readWorkspacePlayerReport } from './workspaceContracts'
@@ -422,6 +426,316 @@ describe('youtubePlayerPreload playability & ready gating', () => {
       videoReadyState: 4,
       videoWidth: 1920,
     })).toBeNull()
+  })
+})
+
+describe('youtubePlayerPreload live progressState timebase, seek, and command serialization', () => {
+  it('converts <12h and >12h progressState into video timebase without trusting padded duration/seekable', () => {
+    // <12h live stream (@SkyNews/live): video.seekable is padded to [0, 3600] while live head is 1240.974
+    expect(computeLiveTimelineState({
+      isLive: true,
+      currentTime: 1240.974,
+      videoSeekable: [[0, 3600]],
+      progressState: {
+        current: 1240.974,
+        offset: 0,
+        seekableStart: 0,
+        seekableEnd: 1240.974,
+        allowSeeking: true,
+        isAtLiveHead: true,
+      },
+    })).toEqual({
+      liveEdge: 1240.974,
+      seekable: [[0, 1240.974]],
+    })
+
+    // <12h live stream rewound -30s behind live head
+    expect(computeLiveTimelineState({
+      isLive: true,
+      currentTime: 1212.634,
+      videoSeekable: [[0, 3600]],
+      progressState: {
+        current: 1212.634,
+        offset: 0,
+        seekableStart: 0,
+        seekableEnd: 1239.992,
+        allowSeeking: true,
+        isAtLiveHead: false,
+      },
+    })).toEqual({
+      liveEdge: 1239.992,
+      seekable: [[0, 1239.992]],
+    })
+
+    // >12h live stream (@LofiGirl/live): offset > 0 shifts mp timebase millions of seconds ahead of video timebase
+    const lofi = computeLiveTimelineState({
+      isLive: true,
+      currentTime: 46790.105,
+      videoSeekable: [[0, 50390.1]],
+      progressState: {
+        current: 3253420.1,
+        offset: 3206630,
+        seekableStart: 3210230,
+        seekableEnd: 3253420.1,
+        allowSeeking: true,
+        isAtLiveHead: true,
+      },
+    })
+    expect(lofi.liveEdge).toBeCloseTo(46790.105, 3)
+    expect(lofi.seekable[0]![0]).toBeCloseTo(3600, 3)
+    expect(lofi.seekable[0]![1]).toBeCloseTo(46790.105, 3)
+
+    // DVR-disabled >12h live stream (@NASA/live): allowSeeking === false collapses seekable to [ct, ct]
+    const nasa = computeLiveTimelineState({
+      isLive: true,
+      currentTime: 46800.22,
+      videoSeekable: [[0, 50400]],
+      progressState: {
+        current: 328037.065,
+        offset: 281236.844,
+        seekableStart: 284841.781,
+        seekableEnd: 328037.065,
+        allowSeeking: false,
+        isAtLiveHead: true,
+      },
+    })
+    expect(nasa.liveEdge).toBeCloseTo(46800.221, 3)
+    expect(nasa.seekable).toEqual([[46800.22, 46800.22]])
+
+    // Live without progressState never leaks padded video.seekable[0][1] = 3600
+    expect(computeLiveTimelineState({
+      isLive: true,
+      currentTime: 985.1,
+      videoSeekable: [[0, 3600]],
+      progressState: null,
+    })).toEqual({
+      liveEdge: 985.1,
+      seekable: [[0, 985.1]],
+    })
+
+    // Non-live VOD keeps original video.seekable and null liveEdge
+    expect(computeLiveTimelineState({
+      isLive: false,
+      currentTime: 120,
+      videoSeekable: [[0, 1800]],
+      progressState: null,
+    })).toEqual({
+      liveEdge: null,
+      seekable: [[0, 1800]],
+    })
+  })
+
+  it('translates seek targets using progressState offset, clamps within DVR window, and blocks seek when allowSeeking is false', () => {
+    expect(computeYouTubeSeekTarget(46760.105, true, {
+      offset: 3206630,
+      seekableStart: 3210230,
+      seekableEnd: 3253420.1,
+      allowSeeking: true,
+    })).toEqual({
+      allowed: true,
+      streamTarget: 3253390.105,
+    })
+
+    // Clamped to seekableEnd / seekableStart
+    expect(computeYouTubeSeekTarget(50000, true, {
+      offset: 3206630,
+      seekableStart: 3210230,
+      seekableEnd: 3253420.1,
+      allowSeeking: true,
+    })).toEqual({
+      allowed: true,
+      streamTarget: 3253420.1,
+    })
+    expect(computeYouTubeSeekTarget(100, true, {
+      offset: 3206630,
+      seekableStart: 3210230,
+      seekableEnd: 3253420.1,
+      allowSeeking: true,
+    })).toEqual({
+      allowed: true,
+      streamTarget: 3210230,
+    })
+
+    // DVR disabled: cleanly rejected
+    expect(computeYouTubeSeekTarget(46770, true, {
+      offset: 281236.844,
+      seekableStart: 284841.781,
+      seekableEnd: 328037.065,
+      allowSeeking: false,
+    })).toEqual({
+      allowed: false,
+      streamTarget: null,
+    })
+  })
+
+  it('executes MAIN_WORLD_SHIM readInfo, offset-translated seekTo, allowSeeking=false guard, and seekToLiveHead', () => {
+    const seekToSpy = vi.fn()
+    const seekToLiveHeadSpy = vi.fn()
+    let progressState = {
+      current: 3253420.1,
+      offset: 3206630,
+      seekableStart: 3210230,
+      seekableEnd: 3253420.1,
+      allowSeeking: true,
+      isAtLiveHead: true,
+    }
+    const fakePlayer: Record<string, unknown> = {
+      classList: { contains: () => false },
+      getPlayerState: () => 1,
+      getDuration: () => 3257020.1,
+      getVideoData: () => ({ isLive: true, video_id: 'live123', title: 'Live' }),
+      getProgressState: () => progressState,
+      seekTo: seekToSpy,
+      seekToLiveHead: seekToLiveHeadSpy,
+    }
+    const fakeWindow: Record<string, unknown> = {}
+    const fakeDocument = {
+      getElementById: (id: string) => (id === 'movie_player' ? fakePlayer : null),
+      querySelector: () => null,
+    }
+    const runShim = new Function('window', 'document', YOUTUBE_MAIN_WORLD_SHIM)
+    runShim(fakeWindow, fakeDocument)
+    const bridge = fakeWindow.__fy1YtBridge as {
+      readInfo: () => { isLive: boolean; progressState?: typeof progressState }
+      seekTo: (target: number) => boolean
+      seekLive: () => boolean
+    }
+
+    const info = bridge.readInfo()
+    expect(info.isLive).toBe(true)
+    expect(info.progressState).toEqual(progressState)
+
+    // >12h live seekTo translates video-timebase target via ps.offset
+    expect(bridge.seekTo(46760.1)).toBe(true)
+    expect(seekToSpy).toHaveBeenLastCalledWith(3253390.1, true)
+
+    // seekLive prefers seekToLiveHead()
+    expect(bridge.seekLive()).toBe(true)
+    expect(seekToLiveHeadSpy).toHaveBeenCalledOnce()
+
+    // Fallback seekLive uses ps.seekableEnd instead of padded getDuration()
+    delete fakePlayer.seekToLiveHead
+    expect(bridge.seekLive()).toBe(true)
+    expect(seekToSpy).toHaveBeenLastCalledWith(3253420.1, true)
+
+    // allowSeeking === false returns false without calling player.seekTo
+    seekToSpy.mockClear()
+    progressState = { ...progressState, allowSeeking: false }
+    expect(bridge.seekTo(46700)).toBe(false)
+    expect(seekToSpy).not.toHaveBeenCalled()
+  })
+
+  it('serializes pause -> seek -> play commands in strict order, emits snapshots, and never falls back to video.currentTime on live streams', async () => {
+    const events: string[] = []
+    let releasePause!: () => void
+    let releaseSeek!: () => void
+    const pauseGate = new Promise<void>(resolve => { releasePause = resolve })
+    const seekGate = new Promise<void>(resolve => { releaseSeek = resolve })
+
+    const video = {
+      paused: false,
+      currentTime: 46800.22,
+      duration: Number.POSITIVE_INFINITY,
+      volume: 1,
+      muted: true,
+      playbackRate: 1,
+      play: vi.fn(async () => {
+        events.push('video.play')
+        video.paused = false
+      }),
+      pause: vi.fn(() => {
+        events.push('video.pause')
+        video.paused = true
+      }),
+    }
+
+    let isLive = true
+    let seekHandled = false
+    const runner = createYouTubeCommandRunner({
+      callMainWorld: async <T,>(expr: string): Promise<T | null> => {
+        if (expr.includes('.pause()')) {
+          events.push('mw.pause:start')
+          await pauseGate
+          events.push('mw.pause:end')
+          return null
+        }
+        if (expr.includes('.seekTo(')) {
+          events.push('mw.seek:start')
+          await seekGate
+          events.push('mw.seek:end')
+          return seekHandled as unknown as T
+        }
+        if (expr.includes('.play()')) {
+          events.push('mw.play')
+          return null
+        }
+        if (expr.includes('.seekLive()')) {
+          events.push('mw.seekLive')
+          return true as unknown as T
+        }
+        return null
+      },
+      getActiveVideo: () => video,
+      isLiveStream: () => isLive,
+      setDesiredVolume: vi.fn(),
+      setDesiredMuted: vi.fn(),
+      setDesiredRate: vi.fn(),
+      setFrameSampling: vi.fn(),
+      captureFullFrame: vi.fn(),
+      refreshState: vi.fn(async () => {}),
+      emitSnapshot: vi.fn(async () => {
+        events.push(`snapshot:paused=${video.paused}:rate=${video.playbackRate}`)
+      }),
+    })
+
+    // Fire pause -> seek -> play -> set-rate concurrently (as ipcRenderer.on does during holdPair)
+    const p1 = runner.enqueue({ type: 'pause' })
+    const p2 = runner.enqueue({ type: 'seek', target: 46770 })
+    const p3 = runner.enqueue({ type: 'play' })
+    const p4 = runner.enqueue({ type: 'set-rate', rate: 1.05 })
+
+    // Even before releasing pauseGate, seek and play must NOT have started!
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(events).toEqual(['mw.pause:start'])
+
+    releasePause()
+    await p1
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(events).toEqual([
+      'mw.pause:start',
+      'mw.pause:end',
+      'video.pause',
+      'snapshot:paused=true:rate=1',
+      'mw.seek:start',
+    ])
+
+    releaseSeek()
+    await Promise.all([p2, p3, p4])
+
+    expect(events).toEqual([
+      'mw.pause:start',
+      'mw.pause:end',
+      'video.pause',
+      'snapshot:paused=true:rate=1',
+      'mw.seek:start',
+      'mw.seek:end',
+      'snapshot:paused=true:rate=1',
+      'mw.play',
+      'video.play',
+      'snapshot:paused=false:rate=1',
+      'snapshot:paused=false:rate=1.05',
+    ])
+    // On live stream with seekHandled=false, video.currentTime was NEVER overwritten directly!
+    expect(video.currentTime).toBe(46800.22)
+    expect(video.paused).toBe(false)
+    expect(video.playbackRate).toBe(1.05)
+
+    // On VOD stream (!isLive) when movie_player.seekTo returns false, video.currentTime fallback IS allowed
+    isLive = false
+    video.duration = 1800
+    seekHandled = false
+    await runner.enqueue({ type: 'seek', target: 420 })
+    expect(video.currentTime).toBe(420)
   })
 })
 

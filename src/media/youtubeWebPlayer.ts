@@ -112,6 +112,10 @@ const MUTE_GUARD_COOLDOWN_MS = 250
 const DEFAULT_CAPTURE_TIMEOUT_MS = 2500
 const DEFAULT_READY_TIMEOUT_MS = 12_000
 const LIVE_EDGE_RATE_CLAMP_WINDOW_SECONDS = 1.5
+const MAX_CLOCK_EXTRAPOLATION_SECONDS = 0.6
+const STALL_UNCHANGED_WINDOW_MS = 350
+const STALE_SEEK_GUARD_TIMEOUT_MS = 1200
+const MONOTONIC_JITTER_TOLERANCE_SECONDS = 0.25
 
 function isPlayableSnapshot(state: YouTubeWebPlayerStateSnapshot | undefined): boolean {
   if (!state) return false
@@ -298,6 +302,12 @@ export class VirtualVideoElement extends EventTarget implements MediaControlTarg
 
   private _currentSrc: string
   private _currentTime = 0
+  private _anchorMediaTime = 0
+  private _anchorWallMs = 0
+  private _anchorRate = 1
+  private _clockFrozen = true
+  private _lastSnapshotTime = Number.NaN
+  private _lastSnapshotAdvancingAt = 0
   private _duration = Number.NaN
   private _paused = true
   private _seeking = false
@@ -363,17 +373,20 @@ export class VirtualVideoElement extends EventTarget implements MediaControlTarg
   get desiredRate(): number { return this._desiredRate }
 
   get currentTime(): number {
-    return this._currentTime
+    return this.readInterpolatedTime(this.now())
   }
 
   set currentTime(target: number) {
     if (!Number.isFinite(target)) return
     const clamped = Math.max(0, target)
-    const startTime = this._currentTime
+    const now = this.now()
+    const startTime = this.readInterpolatedTime(now)
+    this.freezeClockAt(this._currentTime, now)
+    this._lastSnapshotTime = Number.NaN
     this._pendingSeek = {
       target: clamped,
       startTime,
-      startedAt: this.now(),
+      startedAt: now,
       sawGuestSeeking: false,
     }
     this._seeking = true
@@ -389,6 +402,12 @@ export class VirtualVideoElement extends EventTarget implements MediaControlTarg
     if (!Number.isFinite(rate) || rate <= 0) return
     const clamped = clampNumber(rate, MIN_PLAYBACK_RATE, MAX_PLAYBACK_RATE)
     const changed = Math.abs(this._playbackRate - clamped) > 1e-6 || Math.abs(this._desiredRate - clamped) > 1e-6
+    const now = this.now()
+    if (!this._clockFrozen) {
+      this._anchorMediaTime = this.readInterpolatedTime(now)
+      this._anchorWallMs = now
+      this._anchorRate = clamped
+    }
     this._desiredRate = clamped
     this._playbackRate = clamped
     this._rateGuardRetries = 0
@@ -437,10 +456,14 @@ export class VirtualVideoElement extends EventTarget implements MediaControlTarg
   seekLive(): void {
     const liveTarget = this._liveEdge ?? (this._seekable.length > 0 ? this._seekable.end(this._seekable.length - 1) : null)
     if (liveTarget !== null && Number.isFinite(liveTarget)) {
+      const now = this.now()
+      const startTime = this.readInterpolatedTime(now)
+      this.freezeClockAt(this._currentTime, now)
+      this._lastSnapshotTime = Number.NaN
       this._pendingSeek = {
         target: Math.max(0, liveTarget),
-        startTime: this._currentTime,
-        startedAt: this.now(),
+        startTime,
+        startedAt: now,
         sawGuestSeeking: false,
       }
       this._seeking = true
@@ -466,16 +489,96 @@ export class VirtualVideoElement extends EventTarget implements MediaControlTarg
     }
   }
 
-  /** Clear any local pending seek state (e.g. when attachment is torn down or unbound). */
+  /** Clear any local pending seek state (e.g. when attachment is torn down, unbound, or seek times out). */
   resetPendingSeek(): void {
     this._pendingSeek = null
     this._seeking = false
   }
 
   /**
+   * Feed a freshly sampled guest frame `mediaTime` (~15 Hz) into the virtual clock anchor
+   * when playback is actively running, without triggering redundant media DOM events.
+   */
+  observeFrameTime(mediaTime: number): void {
+    if (!Number.isFinite(mediaTime) || mediaTime < 0) return
+    if (
+      this._pendingSeek !== null
+      || this._paused
+      || this._seeking
+      || this._ended
+      || this._readyState < this.HAVE_FUTURE_DATA
+    ) {
+      return
+    }
+    const now = this.now()
+    const displayedBefore = this.readInterpolatedTime(now)
+    const rawDelta = Number.isFinite(this._lastSnapshotTime)
+      ? mediaTime - this._lastSnapshotTime
+      : mediaTime - this._currentTime
+    if (rawDelta > 1e-4 && rawDelta < 5) {
+      this._currentTime = mediaTime
+      this._lastSnapshotTime = mediaTime
+      this._lastSnapshotAdvancingAt = now
+      this._clockFrozen = false
+      const monotonicFloor = displayedBefore > mediaTime
+        && displayedBefore - mediaTime <= MONOTONIC_JITTER_TOLERANCE_SECONDS
+        ? displayedBefore
+        : mediaTime
+      this._anchorMediaTime = monotonicFloor
+      this._anchorWallMs = now
+      this._anchorRate = this._playbackRate
+    } else if (rawDelta <= 0 && !this._clockFrozen && now - this._lastSnapshotAdvancingAt >= STALL_UNCHANGED_WINDOW_MS) {
+      this.freezeClockAt(mediaTime, now)
+    }
+  }
+
+  private freezeClockAt(mediaTime: number, now: number): void {
+    this._clockFrozen = true
+    this._anchorMediaTime = mediaTime
+    this._anchorWallMs = now
+    this._anchorRate = this._playbackRate
+  }
+
+  private readInterpolatedTime(now: number): number {
+    if (
+      this._clockFrozen
+      || this._paused
+      || this._seeking
+      || this._ended
+      || this._readyState < this.HAVE_FUTURE_DATA
+    ) {
+      return this._currentTime
+    }
+    const elapsedSec = Math.max(0, (now - this._anchorWallMs) / 1000)
+    const rate = Number.isFinite(this._anchorRate) && this._anchorRate > 0 ? this._anchorRate : 1
+    const rawExtrapolated = this._anchorMediaTime + elapsedSec * rate
+    const capByMaxDrift = this._currentTime + MAX_CLOCK_EXTRAPOLATION_SECONDS
+    let bounded = Math.min(rawExtrapolated, capByMaxDrift)
+
+    if (this._isLive) {
+      const seekableEnd = this._seekable.length > 0 ? this._seekable.end(this._seekable.length - 1) : null
+      const bufferedEnd = this._buffered.length > 0 ? this._buffered.end(this._buffered.length - 1) : null
+      const baseCeiling = Math.max(
+        this._liveEdge ?? Number.NEGATIVE_INFINITY,
+        seekableEnd ?? Number.NEGATIVE_INFINITY,
+        bufferedEnd ?? Number.NEGATIVE_INFINITY,
+      )
+      if (Number.isFinite(baseCeiling)) {
+        bounded = Math.min(bounded, baseCeiling + Math.min(elapsedSec, MAX_CLOCK_EXTRAPOLATION_SECONDS))
+      }
+    } else if (Number.isFinite(this._duration) && this._duration >= 0) {
+      bounded = Math.min(bounded, this._duration)
+    }
+
+    return Math.max(this._currentTime, bounded)
+  }
+
+  /**
    * Apply a guest `YouTubeWebPlayerStateSnapshot` and dispatch matching media events.
    */
   applySnapshot(snapshot: YouTubeWebPlayerStateSnapshot, event?: YouTubeMediaEventName): void {
+    const now = this.now()
+    const displayedBefore = this.readInterpolatedTime(now)
     const prevReadyState = this._readyState
     const prevPaused = this._paused
     const prevEnded = this._ended
@@ -518,7 +621,7 @@ export class VirtualVideoElement extends EventTarget implements MediaControlTarg
       : this._currentTime
     const guestSeeking = Boolean(snapshot.seeking)
 
-    // --- Seek settlement & stale pre-seek snapshot guard ---
+    // --- Seek settlement & bounded stale pre-seek snapshot guard ---
     let settledPendingSeek = false
     let suppressDuplicateSeekingEvent = false
     if (this._pendingSeek !== null) {
@@ -538,7 +641,11 @@ export class VirtualVideoElement extends EventTarget implements MediaControlTarg
         const distFromTarget = Math.abs(incomingTime - pending.target)
         const distFromStart = Math.abs(incomingTime - pending.startTime)
         const closeThreshold = Math.max(0.5, totalDelta * 0.25)
-        if (distFromTarget <= closeThreshold && (totalDelta <= 0.05 || distFromStart > 0.05)) {
+        const staleGuardExpired = now - pending.startedAt > STALE_SEEK_GUARD_TIMEOUT_MS
+        if (
+          staleGuardExpired
+          || (distFromTarget <= closeThreshold && (totalDelta <= 0.05 || distFromStart > 0.05))
+        ) {
           this._currentTime = incomingTime
           this._seeking = false
           this._pendingSeek = null
@@ -570,7 +677,6 @@ export class VirtualVideoElement extends EventTarget implements MediaControlTarg
         this._rateGuardRetries = 0
         rateChanged = Math.abs(prevRate - reportedRate) > 1e-6
       } else {
-        const now = this.now()
         if (this._rateGuardRetries < RATE_GUARD_MAX_RETRIES && now >= this._rateGuardCooldownUntil) {
           this._rateGuardRetries += 1
           this._rateGuardCooldownUntil = now + RATE_GUARD_COOLDOWN_MS
@@ -587,6 +693,59 @@ export class VirtualVideoElement extends EventTarget implements MediaControlTarg
       }
       this._playbackRate = reportedRate
       rateChanged = Math.abs(prevRate - reportedRate) > 1e-6
+    }
+
+    // --- Bounded monotonic clock anchor update ---
+    const isStallEvent = event === 'waiting'
+      || event === 'stalled'
+      || event === 'pause'
+      || event === 'seeking'
+      || event === 'ended'
+      || event === 'emptied'
+    const canInterpolate = !this._paused
+      && !this._seeking
+      && !this._ended
+      && this._readyState >= this.HAVE_FUTURE_DATA
+      && !isStallEvent
+
+    if (!canInterpolate || settledPendingSeek) {
+      this.freezeClockAt(this._currentTime, now)
+      if (this._readyState < this.HAVE_METADATA) {
+        this._lastSnapshotTime = Number.NaN
+      } else if (!this._seeking) {
+        this._lastSnapshotTime = this._currentTime
+        this._lastSnapshotAdvancingAt = now
+      }
+    } else {
+      const prevSnap = this._lastSnapshotTime
+      const rawDelta = Number.isFinite(prevSnap) ? this._currentTime - prevSnap : 0
+      if (rawDelta > 1e-4) {
+        this._lastSnapshotTime = this._currentTime
+        this._lastSnapshotAdvancingAt = now
+        this._clockFrozen = false
+        const monotonicFloor = !prevSeeking
+          && displayedBefore > this._currentTime
+          && displayedBefore - this._currentTime <= MONOTONIC_JITTER_TOLERANCE_SECONDS
+          ? displayedBefore
+          : this._currentTime
+        this._anchorMediaTime = monotonicFloor
+        this._anchorWallMs = now
+        this._anchorRate = this._playbackRate
+      } else if (!Number.isFinite(prevSnap)) {
+        // First playable snapshot after load/seek: wait for observed movement before extrapolating.
+        this._lastSnapshotTime = this._currentTime
+        this._lastSnapshotAdvancingAt = now
+        this.freezeClockAt(this._currentTime, now)
+      } else if (rawDelta <= 0) {
+        if (now - this._lastSnapshotAdvancingAt >= STALL_UNCHANGED_WINDOW_MS) {
+          this.freezeClockAt(this._currentTime, now)
+          this._lastSnapshotTime = this._currentTime
+        } else if (!this._clockFrozen && rateChanged) {
+          this._anchorMediaTime = displayedBefore
+          this._anchorWallMs = now
+          this._anchorRate = this._playbackRate
+        }
+      }
     }
 
     // --- Volume & mute guard ---
@@ -1203,7 +1362,11 @@ export class YouTubeWebPlayerAttachment implements MediaAttachment {
       wallTime = clampNumber(payload.wallTime + this.frameClockOffsetMs, hostNow - 250, hostNow)
     }
 
-    const mediaTime = typeof payload.mediaTime === 'number' && Number.isFinite(payload.mediaTime)
+    const hasPayloadMediaTime = typeof payload.mediaTime === 'number' && Number.isFinite(payload.mediaTime) && payload.mediaTime >= 0
+    if (hasPayloadMediaTime) {
+      this.video.observeFrameTime(payload.mediaTime)
+    }
+    const mediaTime = hasPayloadMediaTime
       ? payload.mediaTime
       : this.video.currentTime
 

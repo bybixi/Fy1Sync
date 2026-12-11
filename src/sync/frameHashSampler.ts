@@ -180,6 +180,9 @@ const SCENE_CHECK_TIMEOUT_MS = 1_500
 const MAX_GUEST_WALL_DRIFT_MS = 250
 const WEB_FRAME_MAX_WIDTH = 128
 const WEB_FRAME_INTERVAL_MS = 66
+/** Tolerance for ignoring a stale controlTarget.currentTime lagging behind a recent web-frame mediaTime. */
+const WEB_CONTROL_LAG_TOLERANCE_SECONDS = 1.5
+const WEB_OBSERVATION_FRESH_MS = 1_000
 
 function cropWebFrameRgba(
   frame: WebSamplerFrame,
@@ -724,11 +727,35 @@ export class FrameHashSampler {
     return SOURCE_ROLES.every(role => this.canCapture(role))
   }
 
+  private observeControlPosition(role: SourceRole, now: number): boolean {
+    const video = this.mediaTarget(role)
+    if (!Number.isFinite(video.currentTime)) return false
+    if (this.options.isWebPlayer?.(role)) {
+      const previous = this.observations[role]
+      if (previous && !video.seeking) {
+        const epochs = this.captureEpochs(role)
+        const sameTimeline = epochs.historyEpoch === previous.historyEpoch
+          && epochs.shortEpoch === previous.shortEpoch
+          && epochs.seekRevision === previous.seekRevision
+          && epochs.nativeSeekRevision === previous.nativeSeekRevision
+        const lag = previous.media - video.currentTime
+        if (sameTimeline
+          && now - previous.wall <= WEB_OBSERVATION_FRESH_MS
+          && lag >= 0
+          && lag <= WEB_CONTROL_LAG_TOLERANCE_SECONDS) {
+          return true
+        }
+      }
+    }
+    this.observe(role, video.currentTime, now)
+    return true
+  }
+
   private peerHistoryVersion(role: SourceRole): number | null {
     const video = this.mediaTarget(role)
     if (!(this.options.activeRoles?.() ?? SOURCE_ROLES).includes(role) || this.options.paused?.(role, false)
       || video.seeking || video.videoWidth === 0 || video.videoHeight === 0 || !Number.isFinite(video.currentTime)) return null
-    this.observe(role, video.currentTime, performance.now())
+    this.observeControlPosition(role, performance.now())
     return this.historyVersion[role]
   }
   private requestWorker<T extends HashResponse>(
@@ -816,9 +843,7 @@ export class FrameHashSampler {
 
     const perfBefore = performance.now()
     for (const role of SOURCE_ROLES) {
-      const video = this.mediaTarget(role)
-      if (!Number.isFinite(video.currentTime)) return { status: 'insufficient' }
-      this.observe(role, video.currentTime, perfBefore)
+      if (!this.observeControlPosition(role, perfBefore)) return { status: 'insufficient' }
     }
 
     const nowBefore = this.monotonicNow()
@@ -917,9 +942,7 @@ export class FrameHashSampler {
 
     const perfAfter = performance.now()
     for (const role of SOURCE_ROLES) {
-      const video = this.mediaTarget(role)
-      if (!Number.isFinite(video.currentTime)) return { status: 'insufficient' }
-      this.observe(role, video.currentTime, perfAfter)
+      if (!this.observeControlPosition(role, perfAfter)) return { status: 'insufficient' }
     }
 
     const afterConfig = this.options.config()
@@ -1055,9 +1078,8 @@ export class FrameHashSampler {
     this.active = true
     const started = performance.now()
     for (const role of SOURCE_ROLES) {
-      const video = this.mediaTarget(role)
-      if (this.observations[role] && Number.isFinite(video.currentTime)) {
-        this.observe(role, video.currentTime, started)
+      if (this.observations[role]) {
+        this.observeControlPosition(role, started)
       }
     }
     const measureEpoch = (role: SourceRole): string =>

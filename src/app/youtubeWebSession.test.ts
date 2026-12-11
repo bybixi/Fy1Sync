@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StreamSyncerBridge } from '../../electron/contracts'
-import { YOUTUBE_WEB_PLAYER_PARTITION } from '../../electron/youtubeWebPlayerContracts'
+import { YOUTUBE_WEB_PLAYER_PARTITION, type YouTubeHostToGuestMessage, type YouTubeWebPlayerStateSnapshot } from '../../electron/youtubeWebPlayerContracts'
 import type { MediaDescriptor, SourceRole } from '../core/types'
 import type { MediaEngine } from '../media/mediaEngine'
 import type { MediaControlTarget } from '../media/playbackControls'
+import { readTimebase } from '../media/timebase'
+import { VirtualVideoElement } from '../media/youtubeWebPlayer'
+import { AutoSyncController } from '../sync/autoSync'
 import { FrameHashSampler, type SamplerControlTarget, type WebSamplerFrame } from '../sync/frameHashSampler'
 import type { HashRequest, HashResponse } from '../sync/frameHashProtocol'
 import { ApiClient, apiClient, type ApiResult } from './apiClient'
@@ -616,4 +619,333 @@ describe('FrameHashSampler web-frame ingestion', () => {
     sampler.dispose()
     expect(unsubscribeSpy).toHaveBeenCalledTimes(2)
   })
+
+  it('does not trigger false resetShortWindow when web-player controlTarget.currentTime lags behind recent web-frame mediaTime', async () => {
+    const videos: Record<SourceRole, HTMLVideoElement> = {
+      official: document.createElement('video'),
+      commentary: document.createElement('video'),
+    }
+    const virtualOfficial = {
+      paused: false,
+      seeking: false,
+      ended: false,
+      readyState: 4,
+      playbackRate: 1,
+      videoWidth: 1920,
+      videoHeight: 1080,
+      currentTime: 50.0,
+    }
+    const virtualCommentary: SamplerControlTarget = {
+      paused: false,
+      seeking: false,
+      ended: false,
+      readyState: 4,
+      playbackRate: 1,
+      videoWidth: 1280,
+      videoHeight: 720,
+      currentTime: 48.0,
+    }
+
+    let webListener: ((frame: WebSamplerFrame) => void) | null = null
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      controlTarget: role => role === 'official' ? virtualOfficial : virtualCommentary,
+      isWebPlayer: role => role === 'official',
+      subscribeWebFrames: (role, cb) => {
+        if (role === 'official') webListener = cb
+        return () => {}
+      },
+      revision: () => ({ sourceGeneration: 1, observationRevision: 0, continuity: '1:0', seekRevision: 0 }),
+      activeRoles: () => ['official', 'commentary'],
+      config: () => ({
+        regions: {
+          official: { x: 0, y: 0, w: 1, h: 1 },
+          commentary: { x: 0, y: 0, w: 1, h: 1 },
+        },
+        masks: [],
+      }),
+      onStatus: () => {},
+    })
+
+    const pixels = new Uint8Array(128 * 72 * 4).fill(90)
+    vi.advanceTimersByTime(5_000)
+    // Web frames advance smoothly to 50.60 while controlTarget.currentTime lags at 50.00 (-0.60 s > -0.25 s)
+    for (let i = 0; i <= 6; i += 1) {
+      webListener!({
+        width: 128,
+        height: 72,
+        mediaTime: 50.0 + i * 0.1,
+        wallTime: 1000 + i * 100,
+        pixels,
+      })
+      vi.advanceTimersByTime(100)
+      await vi.advanceTimersByTimeAsync(0)
+    }
+
+    // Start measure() while virtualOfficial.currentTime still lags at 50.00 (0.60 s behind 50.60).
+    // observeControlPosition() runs synchronously at measure() entry before checking signal.aborted.
+    await sampler.measure({ windowMs: 1000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: true } })
+
+    const resetsAfterLag = workerInstance!.posted.filter(m => m.type === 'reset' && m.role === 'official')
+    expect(resetsAfterLag).toHaveLength(0)
+
+    // A genuine large backward jump (> 1.5 s) still triggers a discontinuity reset
+    virtualOfficial.currentTime = 45.0
+    await sampler.measure({ windowMs: 1000, appliedOffsetSeconds: 0, fresh: false, signal: { aborted: true } })
+
+    const resetsAfterRealJump = workerInstance!.posted.filter(m => m.type === 'reset' && m.role === 'official')
+    expect(resetsAfterRealJump.length).toBeGreaterThanOrEqual(1)
+
+    sampler.dispose()
+  })
 })
+
+describe('Session holdPair & AutoSync with YouTube web player', () => {
+  it('skips pausing youtube-web roles during manual holdPair seeks while still holding native commentary', async () => {
+    const engine = makeStubEngine()
+    vi.spyOn(apiClient, 'stopBuffer').mockResolvedValue({ ok: true, value: { ok: true } })
+    vi.spyOn(apiClient, 'stopYouTubeWebPlayer').mockResolvedValue({ ok: true, value: { ok: true } })
+    vi.spyOn(apiClient, 'setYouTubeWebMuted').mockResolvedValue({ ok: true, value: { ok: true } })
+
+    const seekSpy = vi.fn(async () => true)
+    const engineWithSeek = Object.assign(engine, {
+      seek: seekSpy,
+      seekOutcomeSequence: vi.fn(() => 0),
+      seekOutcomeFor: vi.fn(() => ({
+        ok: true,
+        dispatched: true,
+        settled: true,
+        clean: true,
+        generation: 1,
+        reason: 'landed' as const,
+      })),
+    })
+
+    const session = new Session({
+      engine: engineWithSeek as unknown as MediaEngine,
+      storage: fakeStorage(),
+      createSampler: () => null,
+    })
+
+    await session.loadSource('official', {
+      kind: 'youtube-web',
+      url: 'https://www.youtube.com/watch?v=holdtest',
+      input: 'https://www.youtube.com/watch?v=holdtest',
+      label: 'YT Official',
+      loop: false,
+      viaProxy: false,
+      platform: 'youtube',
+      youtubeWebPartition: YOUTUBE_WEB_PLAYER_PARTITION,
+    })
+    await session.loadSource('commentary', {
+      kind: 'hls',
+      url: '/buffer/1/commentary/g1/index.m3u8',
+      input: 'https://www.douyu.com/9999',
+      label: 'Commentary',
+      loop: false,
+      viaProxy: false,
+      platform: 'douyu',
+    })
+
+    const seekAuto = (session as unknown as {
+      seekAutomaticallyDetailed(role: SourceRole, target: number, holdPair: boolean): Promise<{ ok: boolean }>
+    }).seekAutomaticallyDetailed.bind(session)
+
+    await seekAuto('official', 95, true)
+    // Official (youtube-web) was NOT paused/resumed; native commentary WAS paused and resumed
+    expect(engine._targets.official.pause).not.toHaveBeenCalled()
+    expect(engine._targets.official.play).not.toHaveBeenCalled()
+    expect(engine._targets.commentary.pause).toHaveBeenCalledTimes(1)
+    expect(engine._targets.commentary.play).toHaveBeenCalledTimes(1)
+
+    session.dispose()
+  })
+
+  it('completes AutoSync settlePlayback + verifyAndCorrect with VirtualVideoElement at 250ms IPC cadence', async () => {
+    let clockMs = 10_000
+    let guestOfficialTime = 1240.0
+    let commentaryTime = 1230.0
+    let seekRevision = 0
+    let nativeSeekRevision = 0
+    let liveEdge = 1245.0
+    const commands: YouTubeHostToGuestMessage[] = []
+
+    const makeSnapshot = (overrides: Partial<YouTubeWebPlayerStateSnapshot> = {}): YouTubeWebPlayerStateSnapshot => ({
+      currentTime: guestOfficialTime,
+      duration: Number.POSITIVE_INFINITY,
+      paused: false,
+      seeking: false,
+      ended: false,
+      readyState: 4,
+      playbackRate: 1,
+      volume: 1,
+      muted: true,
+      videoWidth: 1920,
+      videoHeight: 1080,
+      buffered: [[Math.max(0, guestOfficialTime - 20), liveEdge]],
+      seekable: [[0, liveEdge]],
+      isLive: true,
+      liveEdge,
+      adPlaying: false,
+      qualityId: 'hd1080',
+      availableQualities: [],
+      droppedVideoFrames: 0,
+      totalVideoFrames: 600,
+      ...overrides,
+    })
+
+    let pendingGuestSeek: { target: number; completeAtMs: number } | null = null
+    const virtualOfficial = new VirtualVideoElement({
+      currentSrc: 'https://www.youtube.com/watch?v=live123',
+      initialMuted: true,
+      now: () => clockMs,
+      sendCommand: cmd => {
+        commands.push(cmd)
+        if (cmd.type === 'seek') {
+          // Simulate YouTube DVR seek settling ~200ms later
+          pendingGuestSeek = { target: cmd.target, completeAtMs: clockMs + 200 }
+        }
+      },
+    })
+
+    // Seed initial playing snapshots so VirtualVideoElement observes active movement
+    virtualOfficial.applySnapshot(makeSnapshot({ currentTime: 1239.75 }), 'playing')
+    clockMs += 250
+    guestOfficialTime = 1240.0
+    liveEdge = 1245.25
+    virtualOfficial.applySnapshot(makeSnapshot({ currentTime: guestOfficialTime }), 'timeupdate')
+
+    let lastGuestEmitMs = clockMs
+    const advanceSim = (ms: number): void => {
+      const steps = Math.max(1, Math.ceil(ms / 50))
+      const dtMs = ms / steps
+      for (let i = 0; i < steps; i += 1) {
+        clockMs += dtMs
+        const dtSec = dtMs / 1000
+        commentaryTime += dtSec
+        liveEdge += dtSec
+        if (pendingGuestSeek) {
+          if (clockMs >= pendingGuestSeek.completeAtMs) {
+            guestOfficialTime = pendingGuestSeek.target
+            pendingGuestSeek = null
+            lastGuestEmitMs = clockMs
+            virtualOfficial.applySnapshot(makeSnapshot({ currentTime: guestOfficialTime, seeking: false }), 'seeked')
+          }
+        } else {
+          guestOfficialTime += dtSec * virtualOfficial.playbackRate
+          // Emit guest IPC snapshots strictly at 250 ms cadence (matching Chromium timeupdate)
+          if (clockMs - lastGuestEmitMs >= 250) {
+            lastGuestEmitMs = clockMs
+            virtualOfficial.applySnapshot(makeSnapshot({ currentTime: guestOfficialTime }), 'timeupdate')
+          }
+        }
+      }
+    }
+
+    let measureCalls = 0
+    const controller = new AutoSyncController({
+      measureFrames: async ({ appliedOffsetSeconds }) => {
+        measureCalls += 1
+        // Initial measurement sees official 5.0 s ahead of commentary; after 5.0 s rewind, residual is ~0 s
+        const trueContentGap = (guestOfficialTime - commentaryTime) - 5.0
+        const residual = Math.round(trueContentGap * 1000) / 1000
+        const total = Math.round((appliedOffsetSeconds + residual) * 1000) / 1000
+        return {
+          samples: { official: 30, commentary: 30 },
+          estimate: {
+            status: 'ok',
+            residualSeconds: residual,
+            totalOffsetSeconds: total,
+            direction: Math.abs(total) <= 0.1 ? 'none' : total > 0 ? 'official' : 'commentary',
+            rewindSeconds: Math.abs(total) <= 0.1 ? 0 : Math.abs(total),
+            confidence: 0.99,
+            officialAnchorSpread: 0.01,
+            commentaryAnchorSpread: 0.01,
+            officialEvents: 25,
+            commentaryEvents: 25,
+          },
+        }
+      },
+      sample: async () => {},
+      snapshot: role => {
+        if (role === 'official') {
+          const tb = readTimebase(virtualOfficial, true)
+          return tb ? { role, currentTime: virtualOfficial.currentTime, timebase: tb, ready: true } : null
+        }
+        return {
+          role,
+          currentTime: commentaryTime,
+          timebase: { kind: 'live', seekableStart: 1000, seekableEnd: commentaryTime + 5 },
+          ready: true,
+        }
+      },
+      playbackState: role => {
+        if (role === 'official') {
+          return {
+            paused: virtualOfficial.paused,
+            seeking: virtualOfficial.seeking,
+            ended: virtualOfficial.ended,
+            readyState: virtualOfficial.readyState,
+            busy: false,
+            observationRevision: 0,
+            discontinuities: 0,
+            generation: 1,
+            continuityRevision: 0,
+            seekRevision,
+            nativeSeekRevision,
+            playbackRate: virtualOfficial.playbackRate,
+          }
+        }
+        return {
+          paused: false,
+          seeking: false,
+          ended: false,
+          readyState: 4,
+          busy: false,
+          observationRevision: 0,
+          discontinuities: 0,
+          generation: 1,
+          continuityRevision: 0,
+          seekRevision: 0,
+          nativeSeekRevision: 0,
+          playbackRate: 1,
+        }
+      },
+      seek: async () => true,
+      seekManualDetailed: async (role, target) => {
+        if (role === 'official') {
+          seekRevision += 1
+          nativeSeekRevision += 1
+          virtualOfficial.currentTime = target
+          // Wait for guest seek settlement without pausing official
+          advanceSim(250)
+        }
+        return { ok: true, dispatched: true, settled: !virtualOfficial.seeking, clean: true, generation: 1, reason: 'landed' }
+      },
+      setPlaybackRate: (role, rate) => {
+        if (role === 'official') virtualOfficial.playbackRate = rate
+      },
+      now: () => clockMs,
+      monotonicNow: () => clockMs,
+      sleep: async ms => { advanceSim(ms) },
+    })
+
+    const result = await controller.run({ official: 0, commentary: 0 }, 'manual')
+    expect(result.failure).toBeNull()
+    expect(result.phase).toBe('done')
+    expect(result.applied).toBe(true)
+    expect(result.divergence).not.toBeNull()
+    expect(result.divergence!).toBeLessThanOrEqual(0.15)
+    expect(measureCalls).toBeGreaterThanOrEqual(2)
+    expect(commands.some(cmd => cmd.type === 'seek')).toBe(true)
+    expect(commands.some(cmd => cmd.type === 'pause')).toBe(false)
+
+    // DVR-disabled stream (seekable = [[ct, ct]]) fails cleanly as not-ready instead of hanging on seek
+    virtualOfficial.applySnapshot(makeSnapshot({ seekable: [[guestOfficialTime, guestOfficialTime]] }), 'timeupdate')
+    expect(readTimebase(virtualOfficial, true)).toBeNull()
+    const dvrOffResult = await controller.run({ official: 0, commentary: 0 }, 'manual')
+    expect(dvrOffResult.phase).toBe('failed')
+    expect(dvrOffResult.failure?.kind).toBe('not-ready')
+  })
+})
+

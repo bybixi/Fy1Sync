@@ -1,4 +1,4 @@
-import { session, type IpcMain, type IpcMainInvokeEvent, type ProxyConfig, type Session, type WebContents } from 'electron'
+import { session, type CookiesSetDetails, type IpcMain, type IpcMainInvokeEvent, type ProxyConfig, type Session, type WebContents } from 'electron'
 import type { MediaNetworkOptions } from '../server/mediaNetworkOptions'
 import { parseYouTubeUrl } from '../server/platforms/youtube'
 import type { SourceRole } from '../src/core/types'
@@ -26,8 +26,6 @@ html, body {
 tp-yt-app-drawer,
 ytd-mini-guide-renderer,
 ytd-popup-container,
-ytd-consent-bump-v2-lightbox,
-ytd-enforcement-message-view-model,
 ytd-merch-shelf-renderer,
 #chat,
 #chat-container,
@@ -80,6 +78,52 @@ ytd-merch-shelf-renderer,
   background: #000 !important;
 }
 `.trim()
+
+export function sanitizeYouTubeUserAgent(raw: string): string {
+  return raw
+    .replace(/\s*Electron\/[^\s]+/gi, '')
+    .replace(/\s*Fy1Sync\/[^\s]+/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
+const YOUTUBE_AUTH_COOKIE_NAMES = new Set([
+  'LOGIN_INFO',
+  'SAPISID',
+  '__Secure-1PAPISID',
+  '__Secure-3PAPISID',
+  '__Secure-1PSID',
+  '__Secure-3PSID',
+  'SID',
+  'HSID',
+  'SSID',
+])
+
+export function normalizeElectronCookieDetails(details: CookiesSetDetails): CookiesSetDetails {
+  const next: CookiesSetDetails = { ...details }
+  const name = typeof next.name === 'string' ? next.name : ''
+  if (name.startsWith('__Host-')) {
+    delete next.domain
+    next.secure = true
+    next.path = '/'
+    if (typeof next.url === 'string' && next.url.startsWith('http://')) {
+      next.url = `https://${next.url.slice('http://'.length)}`
+    }
+  } else if (name.startsWith('__Secure-')) {
+    next.secure = true
+    if (typeof next.url === 'string' && next.url.startsWith('http://')) {
+      next.url = `https://${next.url.slice('http://'.length)}`
+    }
+  }
+  if (next.sameSite === 'no_restriction' && !next.secure) {
+    if (typeof next.url === 'string' && next.url.startsWith('https://')) {
+      next.secure = true
+    } else {
+      delete next.sameSite
+    }
+  }
+  return next
+}
 
 export interface ParsedYouTubeWebTarget {
   url: string
@@ -241,6 +285,7 @@ export class YouTubeWebPlayerController {
   private sessionInitialized = false
   private proxyAuth: YouTubeProxyAuth | undefined
   private readonly approved = new Map<SourceRole, ApprovedSlot>()
+  private readonly pendingAttachRoles: SourceRole[] = []
   private readonly guests = new Map<SourceRole, WebContents>()
   private readonly guestRoles = new WeakMap<WebContents, SourceRole>()
   private disposed = false
@@ -254,6 +299,10 @@ export class YouTubeWebPlayerController {
     this.ytSession = created
     if (!this.sessionInitialized) {
       this.sessionInitialized = true
+      if (typeof created.getUserAgent === 'function' && typeof created.setUserAgent === 'function') {
+        const cleanUa = sanitizeYouTubeUserAgent(created.getUserAgent())
+        if (cleanUa) created.setUserAgent(cleanUa)
+      }
       created.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
       created.setPermissionCheckHandler(() => false)
       created.setDevicePermissionHandler?.(() => false)
@@ -284,10 +333,27 @@ export class YouTubeWebPlayerController {
     }
     await target.clearStorageData({ storages: ['cookies'] }).catch(() => {})
     if (!loggedIn) return false
+    let authCookiesApplied = 0
+    const resilientTarget: YoutubeCookieSession = {
+      cookies: {
+        set: async details => {
+          const normalized = normalizeElectronCookieDetails(details)
+          try {
+            await target.cookies.set(normalized)
+            if (typeof normalized.name === 'string' && YOUTUBE_AUTH_COOKIE_NAMES.has(normalized.name)) {
+              authCookiesApplied += 1
+            }
+          } catch {
+            // Skip individual non-essential or prefix-incompatible cookies rather than aborting and wiping auth cookies.
+          }
+        },
+      },
+    }
     try {
-      await this.options.injectYoutubeCookies(target)
-      return true
+      await this.options.injectYoutubeCookies(resilientTarget)
+      return authCookiesApplied > 0
     } catch {
+      if (authCookiesApplied > 0) return true
       await target.clearStorageData({ storages: ['cookies'] }).catch(() => {})
       return false
     }
@@ -347,6 +413,15 @@ export class YouTubeWebPlayerController {
     return this.approved.keys().next().value ?? null
   }
 
+  private matchApprovedRole(rawUrl: string): SourceRole | null {
+    const canonical = parseYouTubeUrl(rawUrl)
+    if (!canonical) return null
+    for (const [role, slot] of this.approved.entries()) {
+      if (slot.url === canonical) return role
+    }
+    return null
+  }
+
   handleWillAttachWebview(
     event: { preventDefault(): void },
     webPreferences: Record<string, unknown>,
@@ -356,10 +431,13 @@ export class YouTubeWebPlayerController {
       event.preventDefault()
       return
     }
-    if (params.partition !== YOUTUBE_WEB_PLAYER_PARTITION || !this.isApprovedUrl(params.src ?? '')) {
+    const matchedRole = this.matchApprovedRole(params.src ?? '')
+    if (params.partition !== YOUTUBE_WEB_PLAYER_PARTITION || !matchedRole) {
       event.preventDefault()
       return
     }
+    this.pendingAttachRoles.push(matchedRole)
+    if (this.pendingAttachRoles.length > 8) this.pendingAttachRoles.shift()
     const ytSession = this.ensureSession()
     delete webPreferences.preloadURL
     webPreferences.preload = this.options.preloadPath
@@ -379,7 +457,8 @@ export class YouTubeWebPlayerController {
 
   attachGuestWebContents(guest: WebContents): void {
     if (this.disposed || guest.isDestroyed()) return
-    const role = this.resolveRoleForUrl(guest.getURL())
+    const queuedRole = this.pendingAttachRoles.shift()
+    const role = (queuedRole && this.approved.has(queuedRole) ? queuedRole : null) ?? this.resolveRoleForUrl(guest.getURL())
     if (role) {
       this.guests.set(role, guest)
       this.guestRoles.set(guest, role)
@@ -455,10 +534,14 @@ export class YouTubeWebPlayerController {
   async stop(role: SourceRole): Promise<void> {
     this.approved.delete(role)
     this.guests.delete(role)
+    for (let i = this.pendingAttachRoles.length - 1; i >= 0; i -= 1) {
+      if (this.pendingAttachRoles[i] === role) this.pendingAttachRoles.splice(i, 1)
+    }
   }
 
   async reset(): Promise<void> {
     this.approved.clear()
+    this.pendingAttachRoles.length = 0
     this.guests.clear()
     if (this.ytSession) {
       await this.ytSession.closeAllConnections().catch(() => {})
@@ -469,6 +552,7 @@ export class YouTubeWebPlayerController {
     if (this.disposed) return
     this.disposed = true
     this.approved.clear()
+    this.pendingAttachRoles.length = 0
     this.guests.clear()
     this.proxyAuth = undefined
     if (this.ytSession) {

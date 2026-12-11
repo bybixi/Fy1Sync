@@ -536,4 +536,161 @@ describe('YouTube Official Web Player Studio UI (WP-4)', () => {
       youtubeWebPartition: YOUTUBE_WEB_PLAYER_PARTITION,
     })))
   })
+
+  it('keeps main youtube-web slot at placement="main" (not parked) while Intake is blocking in single-window mode', async () => {
+    const session = makeSession()
+    const prepare = vi.spyOn(apiClient, 'prepareYouTubeWebPlayer').mockResolvedValue({
+      ok: true,
+      value: {
+        url: 'https://www.youtube.com/watch?v=abcdefghijk',
+        partition: YOUTUBE_WEB_PLAYER_PARTITION,
+        loggedIn: false,
+        videoId: 'abcdefghijk',
+      },
+    })
+
+    const { container } = render(
+      <SessionProvider session={session}>
+        <Studio />
+      </SessionProvider>,
+    )
+
+    // Fresh single-window mount opens Intake automatically (`data-intake="open"`).
+    await waitFor(() => expect(container.querySelector('.studio')?.getAttribute('data-intake')).toBe('open'))
+
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    const field = screen.getByLabelText('直播间链接')
+    fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=abcdefghijk' } })
+    fireEvent.submit(field.closest('form')!)
+
+    await waitFor(() => expect(prepare).toHaveBeenCalledWith('official', 'https://www.youtube.com/watch?v=abcdefghijk'))
+    await waitFor(() => {
+      const slot = container.querySelector('.youtube-webview-layer .youtube-webview-slot[data-role="official"]')
+      expect(slot).not.toBeNull()
+      expect(slot?.getAttribute('data-placement')).toBe('main')
+      expect(slot?.hasAttribute('data-interactive')).toBe(false)
+    })
+    // Intake is still open while loading — slot must not shrink to parked.
+    expect(container.querySelector('.studio')?.getAttribute('data-intake')).toBe('open')
+  })
+
+  it('falls back to native buffer in auto mode when youtube-web stays loading past finishAttachment timeout', async () => {
+    vi.useFakeTimers()
+    try {
+      const session = makeSession()
+      vi.spyOn(apiClient, 'prepareYouTubeWebPlayer').mockResolvedValue({
+        ok: true,
+        value: {
+          url: 'https://www.youtube.com/watch?v=stuck123456',
+          partition: YOUTUBE_WEB_PLAYER_PARTITION,
+          loggedIn: true,
+          videoId: 'stuck123456',
+        },
+      })
+      const emptyLogin = { loggedIn: false, expiresAt: null, hasSessionCookies: false, cookieCount: 0, authKeysPresent: [] as string[] }
+      vi.spyOn(apiClient, 'loginStatus').mockResolvedValue({
+        ok: true,
+        value: {
+          douyu: emptyLogin,
+          youtube: { loggedIn: true, expiresAt: null, hasSessionCookies: true, cookieCount: 4, authKeysPresent: ['SAPISID'] },
+          twitch: emptyLogin,
+          bilibili: emptyLogin,
+          huya: emptyLogin,
+          douyin: emptyLogin,
+        },
+      })
+      const resolveSpy = vi.spyOn(apiClient, 'resolve').mockResolvedValue({
+        ok: false,
+        code: 'offline',
+        message: 'native fallback reached',
+      })
+      const stopSpy = vi.spyOn(apiClient, 'stopYouTubeWebPlayer').mockResolvedValue({ ok: true, value: { ok: true } })
+      const noticeSpy = vi.spyOn(session, 'notice')
+
+      render(
+        <SessionProvider session={session}>
+          <SourceLoaderProvider>
+            <Intake onClose={() => {}} onSchedule={() => {}} />
+          </SourceLoaderProvider>
+        </SessionProvider>,
+      )
+
+      fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+      const field = screen.getByLabelText('直播间链接')
+      fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=stuck123456' } })
+      fireEvent.submit(field.closest('form')!)
+
+      // Flush prepareYouTubeWebPlayer + session.loadSource microtasks so role enters status='loading'.
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(session.engine.getState().official.descriptor?.kind).toBe('youtube-web')
+      expect(session.engine.getState().official.status).toBe('loading')
+      expect(resolveSpy).not.toHaveBeenCalled()
+
+      // Advance past finishAttachment's 15s wait while youtube-web never reached 'ready'.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_100)
+      })
+
+      expect(stopSpy).toHaveBeenCalledWith('official')
+      expect(noticeSpy).toHaveBeenCalledWith('info', expect.stringContaining('已自动切换为原生缓冲模式'))
+      expect(resolveSpy).toHaveBeenCalledTimes(1)
+      expect(resolveSpy.mock.calls[0]?.slice(0, 3)).toEqual([
+        'https://www.youtube.com/watch?v=stuck123456',
+        'youtube',
+        'official',
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('surfaces YouTube login prompt when youtube-web reports login-required instead of falling back', async () => {
+    const session = makeSession()
+    vi.spyOn(apiClient, 'prepareYouTubeWebPlayer').mockResolvedValue({
+      ok: true,
+      value: {
+        url: 'https://www.youtube.com/watch?v=auth1234567',
+        partition: YOUTUBE_WEB_PLAYER_PARTITION,
+        loggedIn: false,
+        videoId: 'auth1234567',
+      },
+    })
+    const resolveSpy = vi.spyOn(apiClient, 'resolve')
+
+    render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider>
+          <Intake onClose={() => {}} onSchedule={() => {}} />
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+
+    fireEvent.click(screen.getByRole('radio', { name: /画面/ }))
+    const field = screen.getByLabelText('直播间链接')
+    fireEvent.change(field, { target: { value: 'https://www.youtube.com/watch?v=auth1234567' } })
+    fireEvent.submit(field.closest('form')!)
+
+    await waitFor(() => expect(session.engine.getState().official.descriptor?.kind).toBe('youtube-web'))
+
+    // Simulate guest preload emitting a fatal login-required error via the bound webview attachment.
+    act(() => {
+      const runtime = (session.engine as unknown as {
+        runtime: Map<string, { webAttachment?: { handleGuestMessage: (msg: unknown) => void } }>
+      }).runtime.get('official')
+      runtime?.webAttachment?.handleGuestMessage({
+        type: 'error',
+        fatal: true,
+        code: 'login-required',
+        message: 'Sign in to confirm you’re not a bot',
+      })
+      session.flush()
+    })
+
+    expect(await screen.findByText(/Sign in to confirm you’re not a bot/)).toBeInTheDocument()
+    expect(resolveSpy).not.toHaveBeenCalled()
+  })
 })

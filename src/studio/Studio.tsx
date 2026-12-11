@@ -2190,6 +2190,7 @@ function YouTubeWebviewLayer({
     mainRole,
     showPreview,
     secondaryInSplit,
+    intakeBlocking,
     chromeVisible,
     chatOpen,
     pipMountRevision,
@@ -2206,15 +2207,15 @@ function YouTubeWebviewLayer({
         const media = snapshot.media[role]
         const descriptor = media.descriptor
         if (media.status === 'empty' || descriptor?.kind !== 'youtube-web') return null
-        const placement: WebviewPlacement = intakeBlocking
-          ? 'parked'
-          : role === mainRole
-            ? (metrics.mainHiddenByFocus ? 'parked' : 'main')
-            : secondaryInSplit
-              ? (metrics.splitHiddenByFocus ? 'parked' : 'split')
-              : showPreview
-                ? 'pip'
-                : 'parked'
+        // Keep the webview at full viewport dimensions behind Intake's opaque overlay (z-index: 70)
+        // so Chromium/YouTube never initializes or decodes inside a throttled 2px x 2px parked box.
+        const placement: WebviewPlacement = role === mainRole
+          ? (metrics.mainHiddenByFocus ? 'parked' : 'main')
+          : secondaryInSplit
+            ? (metrics.splitHiddenByFocus ? 'parked' : 'split')
+            : showPreview
+              ? 'pip'
+              : 'parked'
         const rect = placement === 'main'
           ? metrics.main
           : placement === 'pip'
@@ -2227,7 +2228,7 @@ function YouTubeWebviewLayer({
           : placement === 'split'
             ? metrics.splitFocused
             : false
-        const slotInteractive = interactive && placement !== 'parked'
+        const slotInteractive = interactive && !intakeBlocking && placement !== 'parked'
         return (
           <YouTubeWebviewSlot
             key={`${role}:${session.sourceRevision(role)}`}

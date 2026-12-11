@@ -6842,7 +6842,7 @@ html[data-titlebar='custom']:not(:has(:fullscreen)) .notice-center {
 }
 
 .studio .youtube-webview {
-  display: block;
+  display: inline-flex;
   width: 100%;
   height: 100%;
   border: 0;

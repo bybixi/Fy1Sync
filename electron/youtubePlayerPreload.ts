@@ -54,6 +54,12 @@ const QUALITY_LABEL_MAP: Record<string, string> = {
   auto: '自动',
 }
 
+interface MainWorldPlayabilityStatus {
+  status?: string
+  reason?: string
+  subreason?: string
+}
+
 interface MainWorldPlayerInfo {
   hasPlayer: boolean
   duration: number
@@ -65,8 +71,60 @@ interface MainWorldPlayerInfo {
   title?: string
   author?: string
   videoCodec?: 'av1' | 'vp9' | 'h264'
-  errorText?: string
-  loginRequired?: boolean
+  playabilityStatus?: MainWorldPlayabilityStatus | null
+  videoErrorCode?: string
+  domErrorText?: string
+}
+
+export interface YouTubePlayabilityInput {
+  playabilityStatus?: MainWorldPlayabilityStatus | null
+  videoErrorCode?: string
+  domErrorText?: string
+  videoReadyState?: number
+  videoWidth?: number
+}
+
+export function isYouTubeVideoMetadataReady(
+  video: { readyState: number; videoWidth: number } | null | undefined,
+): boolean {
+  return Boolean(video && video.readyState >= 1 && video.videoWidth > 0)
+}
+
+export function classifyYouTubePlayabilityError(
+  input: YouTubePlayabilityInput,
+): { code: 'login-required' | 'not-live' | 'playback-error'; message: string } | null {
+  if ((input.videoReadyState ?? 0) >= 2 && (input.videoWidth ?? 0) > 0) return null
+  const status = String(input.playabilityStatus?.status ?? '').trim().toUpperCase()
+  const reason = String(input.playabilityStatus?.reason ?? '').trim()
+  const subreason = String(input.playabilityStatus?.subreason ?? '').trim()
+  const domText = String(input.domErrorText ?? '').trim()
+  const videoErrCode = String(input.videoErrorCode ?? '').trim().toLowerCase()
+  const detailText = reason || subreason || domText
+  const combined = `${reason} ${subreason} ${domText}`
+
+  if (
+    status === 'LOGIN_REQUIRED'
+    || videoErrCode === 'auth'
+    || /sign in|登录|confirm you.?re not a bot|验证|机器人|members[- ]only|会员专享/i.test(combined)
+  ) {
+    return {
+      code: 'login-required',
+      message: detailText || '观看此 YouTube 直播需要先登录 YouTube 账号',
+    }
+  }
+  if (status === 'LIVE_STREAM_OFFLINE') {
+    return {
+      code: 'not-live',
+      message: detailText || '该 YouTube 直播间当前未开播',
+    }
+  }
+  if (status === 'UNPLAYABLE' || status === 'ERROR' || Boolean(domText)) {
+    return {
+      code: 'playback-error',
+      message: detailText || 'YouTube 直播流无法播放',
+    }
+  }
+  return null
 }
 
 const MAIN_WORLD_SHIM = `
@@ -91,6 +149,49 @@ const MAIN_WORLD_SHIM = `
     const m = /\\d+p(\\d{2,3})/i.exec(String(label || ''));
     return m ? Number(m[1]) : undefined;
   }
+  function readTextRuns(node) {
+    if (!node || typeof node !== 'object') return '';
+    if (typeof node.simpleText === 'string' && node.simpleText.trim()) return node.simpleText.trim();
+    if (Array.isArray(node.runs)) {
+      return node.runs.map(r => (r && typeof r.text === 'string' ? r.text : '')).join('').trim();
+    }
+    return '';
+  }
+  function readPlayability(player) {
+    try {
+      const resp = (player && typeof player.getPlayerResponse === 'function' ? player.getPlayerResponse() : null)
+        || window.ytInitialPlayerResponse
+        || null;
+      const ps = resp && resp.playabilityStatus;
+      if (!ps || typeof ps !== 'object') return null;
+      const errRenderer = ps.errorScreen && ps.errorScreen.playerErrorMessageRenderer;
+      const subreason = readTextRuns(errRenderer && errRenderer.subreason) || readTextRuns(errRenderer && errRenderer.reason);
+      return {
+        ...(typeof ps.status === 'string' && ps.status ? { status: ps.status } : {}),
+        ...(typeof ps.reason === 'string' && ps.reason.trim() ? { reason: ps.reason.trim() } : {}),
+        ...(subreason ? { subreason } : {}),
+      };
+    } catch {}
+    return null;
+  }
+  function readDomErrorText() {
+    try {
+      const selectors = [
+        'yt-player-error-message-renderer #reason',
+        'yt-player-error-message-renderer #subreason',
+        '.ytp-error-content-wrap-reason',
+        'ytd-enforcement-message-view-model',
+      ];
+      const parts = [];
+      for (const sel of selectors) {
+        const el = document.querySelector(sel);
+        const text = el && el.textContent ? el.textContent.replace(/\\s+/g, ' ').trim() : '';
+        if (text && !parts.includes(text)) parts.push(text);
+      }
+      return parts.join(' ').slice(0, 240);
+    } catch {}
+    return '';
+  }
   function dismissInterruptions() {
     try {
       const skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
@@ -105,9 +206,8 @@ const MAIN_WORLD_SHIM = `
     readInfo() {
       dismissInterruptions();
       const player = getPlayer();
-      const errorEl = document.querySelector('yt-player-error-message-renderer #reason, .ytp-error-content-wrap-reason');
-      const errorText = errorEl && errorEl.textContent ? errorEl.textContent.trim() : '';
-      const loginRequired = /sign in|登录|confirm you.?re not a bot|验证/i.test(errorText);
+      const playabilityStatus = readPlayability(player);
+      const domErrorText = readDomErrorText();
       if (!player) {
         return {
           hasPlayer: false,
@@ -116,8 +216,8 @@ const MAIN_WORLD_SHIM = `
           adPlaying: false,
           qualityId: 'auto',
           availableQualities: [],
-          ...(errorText ? { errorText } : {}),
-          ...(loginRequired ? { loginRequired } : {}),
+          ...(playabilityStatus ? { playabilityStatus } : {}),
+          ...(domErrorText ? { domErrorText } : {}),
         };
       }
       let duration = NaN;
@@ -168,6 +268,7 @@ const MAIN_WORLD_SHIM = `
         }
       } catch {}
       const videoCodec = parseCodec(stats);
+      const videoErrorCode = typeof videoData.errorCode === 'string' && videoData.errorCode ? videoData.errorCode : '';
       return {
         hasPlayer: true,
         duration,
@@ -179,8 +280,9 @@ const MAIN_WORLD_SHIM = `
         ...(typeof videoData.title === 'string' && videoData.title ? { title: videoData.title } : {}),
         ...(typeof videoData.author === 'string' && videoData.author ? { author: videoData.author } : {}),
         ...(videoCodec ? { videoCodec } : {}),
-        ...(errorText ? { errorText } : {}),
-        ...(loginRequired ? { loginRequired } : {}),
+        ...(playabilityStatus ? { playabilityStatus } : {}),
+        ...(videoErrorCode ? { videoErrorCode } : {}),
+        ...(domErrorText ? { domErrorText } : {}),
       };
     },
     play() {
@@ -455,8 +557,14 @@ function watchFirstFrame(video: HTMLVideoElement): void {
   if (firstFrameSent) return
   const mark = () => {
     if (firstFrameSent || activeVideo !== video) return
+    if (!isYouTubeVideoMetadataReady(video)) return
     firstFrameSent = true
-    sendToHost({ type: 'first-frame', state: buildSnapshot(video) })
+    const state = buildSnapshot(video)
+    if (!readySent) {
+      readySent = true
+      sendToHost({ type: 'ready', state })
+    }
+    sendToHost({ type: 'first-frame', state })
   }
   if (typeof video.requestVideoFrameCallback === 'function') {
     video.requestVideoFrameCallback(() => mark())
@@ -504,10 +612,10 @@ function bindVideo(video: HTMLVideoElement): void {
         lastThrottledEmit = now
       }
       const state = buildSnapshot(video)
-      if (!readySent && video.readyState >= 1) {
+      if (!readySent && isYouTubeVideoMetadataReady(video)) {
         readySent = true
         sendToHost({ type: 'ready', state })
-      } else {
+      } else if (readySent || video.readyState >= 1) {
         sendToHost({ type: 'state', state, event: type })
       }
     })
@@ -526,19 +634,29 @@ async function pollPlayer(): Promise<void> {
   const info = await callMainWorld<MainWorldPlayerInfo>('window.__fy1YtBridge.readInfo()')
   if (info) {
     cachedInfo = info
-    if (info.errorText && info.errorText !== lastErrorSent) {
-      lastErrorSent = info.errorText
-      sendToHost({
-        type: 'error',
-        fatal: true,
-        code: info.loginRequired ? 'login-required' : 'playback-error',
-        message: info.errorText,
-      })
+    const classified = classifyYouTubePlayabilityError({
+      playabilityStatus: info.playabilityStatus,
+      videoErrorCode: info.videoErrorCode,
+      domErrorText: info.domErrorText,
+      videoReadyState: activeVideo?.readyState ?? 0,
+      videoWidth: activeVideo?.videoWidth ?? 0,
+    })
+    if (classified) {
+      const errorKey = `${classified.code}:${classified.message}`
+      if (errorKey !== lastErrorSent) {
+        lastErrorSent = errorKey
+        sendToHost({
+          type: 'error',
+          fatal: true,
+          code: classified.code,
+          message: classified.message,
+        })
+      }
     }
   }
   if (activeVideo) {
     const state = buildSnapshot(activeVideo)
-    if (!readySent && (cachedInfo.hasPlayer || activeVideo.readyState >= 1)) {
+    if (!readySent && isYouTubeVideoMetadataReady(activeVideo)) {
       readySent = true
       sendToHost({ type: 'ready', state })
     } else if (readySent) {
@@ -619,10 +737,6 @@ async function handleHostCommand(command: YouTubeHostToGuestMessage): Promise<vo
   }
 }
 
-ipcRenderer.on(YOUTUBE_WEB_PLAYER_GUEST_CHANNEL, (_event, message: YouTubeHostToGuestMessage) => {
-  void handleHostCommand(message)
-})
-
 function bootstrap(): void {
   const observer = new MutationObserver(() => {
     const video = document.querySelector<HTMLVideoElement>('video.html5-main-video')
@@ -635,8 +749,13 @@ function bootstrap(): void {
   setInterval(() => { void pollPlayer() }, 500)
 }
 
-if (document.readyState === 'loading') {
-  window.addEventListener('DOMContentLoaded', bootstrap, { once: true })
-} else {
-  bootstrap()
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  ipcRenderer.on(YOUTUBE_WEB_PLAYER_GUEST_CHANNEL, (_event, message: YouTubeHostToGuestMessage) => {
+    void handleHostCommand(message)
+  })
+  if (document.readyState === 'loading') {
+    window.addEventListener('DOMContentLoaded', bootstrap, { once: true })
+  } else {
+    bootstrap()
+  }
 }

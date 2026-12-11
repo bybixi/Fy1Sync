@@ -4,6 +4,8 @@ import type { IpcMain, IpcMainInvokeEvent, Session, WebContents } from 'electron
 
 vi.mock('electron', () => ({
   session: { fromPartition: vi.fn() },
+  ipcRenderer: { sendToHost: vi.fn(), on: vi.fn() },
+  webFrame: { executeJavaScript: vi.fn() },
 }))
 import { DEFAULT_MEDIA_NETWORK, type MediaNetworkOptions } from '../server/mediaNetworkOptions'
 import type { LoginStatus } from './cookies'
@@ -13,10 +15,17 @@ import {
   installYouTubeWebPlayerIpc,
   isAllowedYouTubeGuestNavigation,
   isBlockedYouTubeSubresource,
+  normalizeElectronCookieDetails,
   parseYouTubeWebPlayerTarget,
+  sanitizeYouTubeUserAgent,
   toChromiumProxyConfig,
   youtubeProxyConfigFromMedia,
 } from './youtubeWebPlayer'
+import {
+  classifyYouTubePlayabilityError,
+  isYouTubeVideoMetadataReady,
+} from './youtubePlayerPreload'
+import { readWorkspacePlayerReport } from './workspaceContracts'
 import {
   YOUTUBE_WEB_PLAYER_IPC_CHANNEL,
   YOUTUBE_WEB_PLAYER_PARTITION,
@@ -38,6 +47,8 @@ function createFakeSession() {
   const emitter = new EventEmitter()
   let beforeRequestHandler: ((details: { url: string }, cb: (resp: { cancel: boolean }) => void) => void) | null = null
   const fakeSession = Object.assign(emitter, {
+    getUserAgent: vi.fn(() => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/152.0.0.0 Fy1Sync/0.9.1 Electron/44.9.3 Safari/537.36'),
+    setUserAgent: vi.fn(),
     setPermissionRequestHandler: vi.fn(),
     setPermissionCheckHandler: vi.fn(),
     setDevicePermissionHandler: vi.fn(),
@@ -167,7 +178,17 @@ describe('navigation & subresource allowlists', () => {
 describe('YouTubeWebPlayerController', () => {
   it('prepares session with proxy & cookies, hardens will-attach-webview, and locks down guest webContents', async () => {
     const fakeSess = createFakeSession()
-    const injectYoutubeCookies = vi.fn().mockResolvedValue(undefined)
+    const injectYoutubeCookies = vi.fn(async target => {
+      await target.cookies.set({
+        url: 'https://www.youtube.com/',
+        domain: '.youtube.com',
+        path: '/',
+        name: 'LOGIN_INFO',
+        value: 'token',
+        secure: true,
+        httpOnly: true,
+      })
+    })
     const stopBuffer = vi.fn().mockResolvedValue(undefined)
     const controller = new YouTubeWebPlayerController({
       preloadPath: '/app/dist/electron/youtube-player-preload.cjs',
@@ -185,11 +206,15 @@ describe('YouTubeWebPlayerController', () => {
       loggedIn: true,
       videoId: 'dQw4w9WgXcQ',
     })
+    expect(fakeSess.spies.setUserAgent).toHaveBeenCalledWith(
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/152.0.0.0 Safari/537.36',
+    )
     expect(fakeSess.spies.setProxy).toHaveBeenCalledWith({
       mode: 'fixed_servers',
       proxyRules: 'http=127.0.0.1:7897;https=127.0.0.1:7897',
     })
-    expect(injectYoutubeCookies).toHaveBeenCalledWith(fakeSess.session)
+    expect(injectYoutubeCookies).toHaveBeenCalledOnce()
+    expect(fakeSess.spies.cookies.set).toHaveBeenCalledWith(expect.objectContaining({ name: 'LOGIN_INFO' }))
     expect(stopBuffer).toHaveBeenCalledWith('official')
     expect(fakeSess.invokeBeforeRequest('https://www.youtube.com/live_chat?v=dQw4w9WgXcQ')).toBe(true)
     expect(fakeSess.invokeBeforeRequest('https://www.youtube.com/watch?v=dQw4w9WgXcQ')).toBe(false)
@@ -272,6 +297,180 @@ describe('YouTubeWebPlayerController', () => {
     expect(prepared.loggedIn).toBe(false)
     expect(injectYoutubeCookies).not.toHaveBeenCalled()
     expect(fakeSess.spies.clearStorageData).toHaveBeenCalledWith({ storages: ['cookies'] })
+  })
+
+  it('normalizes __Host-/__Secure- cookies and survives individual cookie rejections without wiping auth cookies', async () => {
+    expect(normalizeElectronCookieDetails({
+      url: 'http://accounts.google.com/foo',
+      domain: '.accounts.google.com',
+      path: '/foo',
+      name: '__Host-GAPS',
+      value: '1:abc',
+      secure: false,
+    })).toEqual({
+      url: 'https://accounts.google.com/foo',
+      path: '/',
+      name: '__Host-GAPS',
+      value: '1:abc',
+      secure: true,
+    })
+    expect(normalizeElectronCookieDetails({
+      url: 'http://youtube.com/',
+      domain: '.youtube.com',
+      path: '/',
+      name: '__Secure-3PSID',
+      value: 'sid',
+      secure: false,
+      sameSite: 'no_restriction',
+    })).toMatchObject({ url: 'https://youtube.com/', secure: true, sameSite: 'no_restriction' })
+    expect(sanitizeYouTubeUserAgent('Chrome/152.0 Fy1Sync/0.9.1 Electron/44.9.3 Safari/537.36'))
+      .toBe('Chrome/152.0 Safari/537.36')
+
+    const fakeSess = createFakeSession()
+    fakeSess.spies.cookies.set.mockImplementation(async (details: { name?: string }) => {
+      if (details.name === 'BAD_COOKIE') throw new Error('EXCLUDE_INVALID_PREFIX')
+    })
+    const controller = new YouTubeWebPlayerController({
+      preloadPath: '/preload.cjs',
+      mediaOptions: () => DEFAULT_MEDIA_NETWORK,
+      loginStatus: async () => emptyLoginStatus(true),
+      injectYoutubeCookies: async target => {
+        await target.cookies.set({ url: 'https://accounts.google.com/', domain: '.accounts.google.com', path: '/', name: '__Host-GAPS', value: 'v', secure: true })
+        await target.cookies.set({ url: 'https://www.youtube.com/', name: 'BAD_COOKIE', value: 'bad' })
+        await target.cookies.set({ url: 'https://www.youtube.com/', domain: '.youtube.com', path: '/', name: 'LOGIN_INFO', value: 'ok', secure: true })
+      },
+      createSession: () => fakeSess.session,
+    })
+
+    const prepared = await controller.prepare('official', 'https://youtu.be/dQw4w9WgXcQ')
+    expect(prepared.loggedIn).toBe(true)
+    // Clear was called once before injection, NEVER a second time to wipe valid cookies after BAD_COOKIE failed.
+    expect(fakeSess.spies.clearStorageData).toHaveBeenCalledTimes(1)
+    expect(fakeSess.spies.cookies.set).toHaveBeenCalledWith(expect.objectContaining({ name: '__Host-GAPS', path: '/', secure: true }))
+    const hostCall = fakeSess.spies.cookies.set.mock.calls.find(call => call[0]?.name === '__Host-GAPS')
+    expect(hostCall?.[0]?.domain).toBeUndefined()
+  })
+
+  it('queues roles from will-attach-webview to did-attach-webview even when initial guest.getURL() is empty', async () => {
+    const fakeSess = createFakeSession()
+    const controller = new YouTubeWebPlayerController({
+      preloadPath: '/preload.cjs',
+      mediaOptions: () => DEFAULT_MEDIA_NETWORK,
+      loginStatus: async () => emptyLoginStatus(false),
+      injectYoutubeCookies: vi.fn(),
+      createSession: () => fakeSess.session,
+    })
+    const official = await controller.prepare('official', 'https://youtu.be/dQw4w9WgXcQ')
+    const commentary = await controller.prepare('commentary', 'https://www.youtube.com/@LCK/live')
+    controller.setMuted('official', true)
+    controller.setMuted('commentary', false)
+
+    // Attach commentary first, then official — both guests report empty initial URL at did-attach-webview!
+    controller.handleWillAttachWebview({ preventDefault: vi.fn() }, {}, { partition: YOUTUBE_WEB_PLAYER_PARTITION, src: commentary.url })
+    controller.handleWillAttachWebview({ preventDefault: vi.fn() }, {}, { partition: YOUTUBE_WEB_PLAYER_PARTITION, src: official.url })
+
+    const commentaryGuest = createFakeGuest('')
+    const officialGuest = createFakeGuest('')
+    controller.attachGuestWebContents(commentaryGuest.guest)
+    controller.attachGuestWebContents(officialGuest.guest)
+
+    expect(commentaryGuest.spies.setAudioMuted).toHaveBeenCalledWith(false)
+    expect(officialGuest.spies.setAudioMuted).toHaveBeenCalledWith(true)
+  })
+})
+
+describe('youtubePlayerPreload playability & ready gating', () => {
+  it('requires readyState >= 1 and videoWidth > 0 before reporting ready', () => {
+    expect(isYouTubeVideoMetadataReady(null)).toBe(false)
+    expect(isYouTubeVideoMetadataReady({ readyState: 0, videoWidth: 0 })).toBe(false)
+    expect(isYouTubeVideoMetadataReady({ readyState: 1, videoWidth: 0 })).toBe(false)
+    expect(isYouTubeVideoMetadataReady({ readyState: 0, videoWidth: 1920 })).toBe(false)
+    expect(isYouTubeVideoMetadataReady({ readyState: 1, videoWidth: 1920 })).toBe(true)
+    expect(isYouTubeVideoMetadataReady({ readyState: 4, videoWidth: 3840 })).toBe(true)
+  })
+
+  it('classifies playabilityStatus, videoData.errorCode=auth, and DOM errors while ignoring stale errors during active playback', () => {
+    expect(classifyYouTubePlayabilityError({
+      playabilityStatus: { status: 'UNPLAYABLE', reason: '此直播录像无法播放。' },
+      videoErrorCode: 'auth',
+      videoReadyState: 0,
+      videoWidth: 0,
+    })).toEqual({ code: 'login-required', message: '此直播录像无法播放。' })
+
+    expect(classifyYouTubePlayabilityError({
+      playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'Sign in to confirm you’re not a bot' },
+      videoReadyState: 0,
+      videoWidth: 0,
+    })).toEqual({ code: 'login-required', message: 'Sign in to confirm you’re not a bot' })
+
+    expect(classifyYouTubePlayabilityError({
+      playabilityStatus: { status: 'LIVE_STREAM_OFFLINE', reason: '该直播已结束' },
+      videoReadyState: 0,
+      videoWidth: 0,
+    })).toEqual({ code: 'not-live', message: '该直播已结束' })
+
+    expect(classifyYouTubePlayabilityError({
+      playabilityStatus: { status: 'UNPLAYABLE', reason: '此视频不可用' },
+      videoReadyState: 0,
+      videoWidth: 0,
+    })).toEqual({ code: 'playback-error', message: '此视频不可用' })
+
+    // Active playback ignores stale ytInitialPlayerResponse
+    expect(classifyYouTubePlayabilityError({
+      playabilityStatus: { status: 'UNPLAYABLE', reason: 'stale' },
+      videoErrorCode: 'auth',
+      videoReadyState: 4,
+      videoWidth: 1920,
+    })).toBeNull()
+  })
+})
+
+describe('workspaceContracts youtube-web support', () => {
+  it('accepts youtube-web descriptors in readWorkspacePlayerReport', () => {
+    const report = readWorkspacePlayerReport({
+      slots: {
+        official: {
+          status: 'ready',
+          firstFrame: true,
+          busy: false,
+          sourceRevision: 1,
+          descriptor: {
+            kind: 'youtube-web',
+            url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+            input: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+            label: 'YouTube 直播',
+            loop: false,
+            viaProxy: false,
+            platform: 'youtube',
+          },
+          notes: [],
+          mediaError: null,
+          problem: null,
+          login: null,
+          signedIn: true,
+          loggingIn: false,
+          updatingTool: false,
+        },
+        commentary: {
+          status: 'empty',
+          firstFrame: false,
+          busy: false,
+          sourceRevision: 0,
+          descriptor: null,
+          notes: [],
+          mediaError: null,
+          problem: null,
+          login: null,
+          signedIn: false,
+          loggingIn: false,
+          updatingTool: false,
+        },
+      },
+      restoring: false,
+      restoreProblem: null,
+    })
+    expect(report).not.toBeNull()
+    expect(report?.slots.official.descriptor?.kind).toBe('youtube-web')
   })
 })
 

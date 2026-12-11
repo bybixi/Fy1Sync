@@ -110,8 +110,14 @@ const RATE_GUARD_COOLDOWN_MS = 250
 const RATE_GUARD_MAX_RETRIES = 6
 const MUTE_GUARD_COOLDOWN_MS = 250
 const DEFAULT_CAPTURE_TIMEOUT_MS = 2500
-const DEFAULT_READY_TIMEOUT_MS = 20_000
+const DEFAULT_READY_TIMEOUT_MS = 12_000
 const LIVE_EDGE_RATE_CLAMP_WINDOW_SECONDS = 1.5
+
+function isPlayableSnapshot(state: YouTubeWebPlayerStateSnapshot | undefined): boolean {
+  if (!state) return false
+  return Number.isFinite(state.readyState) && state.readyState >= 1
+    && Number.isFinite(state.videoWidth) && state.videoWidth > 0
+}
 
 function clampNumber(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
@@ -813,6 +819,10 @@ export class YouTubeWebPlayerAttachment implements MediaAttachment {
       next.removeEventListener('destroyed', onDestroyed)
     }
 
+    // Arm startup timeout immediately on bind so denied/stalled attachments before dom-ready
+    // still fail cleanly with `player-timeout` instead of hanging forever.
+    this.armReadyTimeout()
+
     // If the webview is already attached and done loading (e.g. re-binding on source refresh),
     // try requesting state immediately; Electron will throw if dom-ready has not fired yet,
     // which sendToGuest gracefully queues until dom-ready fires.
@@ -820,7 +830,6 @@ export class YouTubeWebPlayerAttachment implements MediaAttachment {
       try {
         if (!next.isLoading()) {
           this.webviewReady = true
-          this.armReadyTimeout()
           this.syncInitialGuestState()
           this.flushQueuedCommands()
         }
@@ -835,20 +844,26 @@ export class YouTubeWebPlayerAttachment implements MediaAttachment {
   handleGuestMessage(message: YouTubeGuestToHostMessage): void {
     if (this.destroyed || !message || typeof message !== 'object') return
     switch (message.type) {
-      case 'ready':
-        this.guestReadyReceived = true
-        this.clearReadyTimeout()
+      case 'ready': {
         this.applyGuestState(message.state)
-        this.handlers.onReady?.(message.state)
-        break
-      case 'state':
-        if (message.state.readyState >= 1) {
+        if (isPlayableSnapshot(message.state)) {
           this.guestReadyReceived = true
           this.clearReadyTimeout()
+          this.handlers.onReady?.(message.state)
         }
+        break
+      }
+      case 'state': {
+        const wasReady = this.guestReadyReceived
         this.applyGuestState(message.state, message.event)
+        if (isPlayableSnapshot(message.state)) {
+          this.guestReadyReceived = true
+          this.clearReadyTimeout()
+          if (!wasReady) this.handlers.onReady?.(message.state)
+        }
         this.handlers.onState?.(message.state, message.event)
         break
+      }
       case 'first-frame':
         this.guestReadyReceived = true
         this.clearReadyTimeout()
@@ -1013,8 +1028,7 @@ export class YouTubeWebPlayerAttachment implements MediaAttachment {
   }
 
   private armReadyTimeout(): void {
-    this.clearReadyTimeout()
-    if (this.guestReadyReceived || this.readyTimeoutMs <= 0) return
+    if (this.readyTimer !== null || this.guestReadyReceived || this.readyTimeoutMs <= 0) return
     this.readyTimer = setTimeout(() => {
       this.readyTimer = null
       if (this.destroyed || this.guestReadyReceived) return

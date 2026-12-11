@@ -455,6 +455,93 @@ describe('YouTubeWebPlayerAttachment', () => {
     attachment.destroy()
   })
 
+  it('emits player-timeout detail.code when webview never emits dom-ready (default 12s timeout)', async () => {
+    vi.useFakeTimers()
+    const onError = vi.fn()
+    const attachment = new YouTubeWebPlayerAttachment({
+      url: 'https://www.youtube.com/watch?v=abc123XYZ09',
+      handlers: { onError },
+    })
+    const webview = createMockWebview({ throwUntilReady: true })
+    attachment.bindWebview(webview)
+    // Never emit dom-ready (e.g. will-attach-webview denied or navigation hung).
+    await vi.advanceTimersByTimeAsync(11_900)
+    expect(onError).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(200)
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError.mock.calls[0]![0]).toMatchObject({
+      fatal: true,
+      detail: { code: 'player-timeout' },
+    })
+    attachment.destroy()
+  })
+
+  it('ignores premature ready at readyState === 0 or videoWidth === 0 and keeps timeout armed', async () => {
+    vi.useFakeTimers()
+    const onReady = vi.fn()
+    const onError = vi.fn()
+    const attachment = new YouTubeWebPlayerAttachment({
+      url: 'https://www.youtube.com/watch?v=abc123XYZ09',
+      readyTimeoutMs: 200,
+      handlers: { onReady, onError },
+    })
+    const webview = createMockWebview({ throwUntilReady: true })
+    attachment.bindWebview(webview)
+    webview.emitDomReady()
+
+    // Premature ready with readyState=0 / videoWidth=0 must NOT cancel timeout or trigger onReady.
+    webview.emitGuestMessage({
+      type: 'ready',
+      state: makeSnapshot({ readyState: 0, videoWidth: 0, videoHeight: 0 }),
+    })
+    webview.emitGuestMessage({
+      type: 'state',
+      state: makeSnapshot({ readyState: 1, videoWidth: 0, videoHeight: 0 }),
+    })
+    expect(onReady).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(210)
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError.mock.calls[0]![0]).toMatchObject({
+      fatal: true,
+      detail: { code: 'player-timeout' },
+    })
+    attachment.destroy()
+  })
+
+  it('clears readyTimeout once genuine playable state or first-frame arrives', async () => {
+    vi.useFakeTimers()
+    const onReady = vi.fn()
+    const onError = vi.fn()
+    const attachment = new YouTubeWebPlayerAttachment({
+      url: 'https://www.youtube.com/watch?v=abc123XYZ09',
+      readyTimeoutMs: 200,
+      handlers: { onReady, onError },
+    })
+    const webview = createMockWebview({ throwUntilReady: true })
+    attachment.bindWebview(webview)
+    webview.emitDomReady()
+
+    // Ignore premature ready at readyState=0, then accept genuine playable state.
+    webview.emitGuestMessage({
+      type: 'ready',
+      state: makeSnapshot({ readyState: 0, videoWidth: 0, videoHeight: 0 }),
+    })
+    expect(onReady).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(100)
+    webview.emitGuestMessage({
+      type: 'state',
+      state: makeSnapshot({ readyState: 2, videoWidth: 1280, videoHeight: 720 }),
+    })
+    expect(onReady).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(500)
+    expect(onError).not.toHaveBeenCalled()
+    attachment.destroy()
+  })
+
   it('emits player-timeout detail.code when guest never becomes ready after dom-ready', async () => {
     vi.useFakeTimers()
     const onError = vi.fn()
@@ -653,5 +740,50 @@ describe('MediaEngine youtube-web integration', () => {
 
     expect(engine.getState().official.status).toBe('ready')
     expect(engine.getState().official.currentTime).toBe(42)
+  })
+
+  it('does not rebind a stale outgoing <webview> when reloading or switching youtube-web sources', async () => {
+    const engine = makeEngine()
+    await engine.load('official', youtubeWebDescriptor({ url: 'https://www.youtube.com/watch?v=firstVideo11' }))
+    const oldWebview = createMockWebview()
+    engine.attachWebviewElement('official', oldWebview)
+    oldWebview.emitDomReady()
+    oldWebview.emitGuestMessage({ type: 'ready', state: makeSnapshot({ currentTime: 55 }) })
+    await flush()
+    expect(engine.getState().official.status).toBe('ready')
+    expect(engine.getState().official.currentTime).toBe(55)
+
+    // Reload/switch to a second youtube-web URL before React unmounts oldWebview.
+    await engine.load('official', youtubeWebDescriptor({ url: 'https://www.youtube.com/watch?v=secondVid22' }))
+    expect(engine.getState().official.status).toBe('loading')
+
+    // Stale events from the outgoing webview must NOT contaminate the new attachment.
+    oldWebview.emitGuestMessage({ type: 'ready', state: makeSnapshot({ currentTime: 99 }) })
+    oldWebview.emitGuestMessage({ type: 'first-frame', state: makeSnapshot({ currentTime: 99 }) })
+    await flush()
+    expect(engine.getState().official.status).toBe('loading')
+    expect(engine.getState().official.firstFrame).toBe(false)
+
+    // React unmounts old slot and mounts the newly keyed webview.
+    engine.attachWebviewElement('official', null)
+    const nextWebview = createMockWebview()
+    engine.attachWebviewElement('official', nextWebview)
+    nextWebview.emitDomReady()
+    // Premature readyState=0 / videoWidth=0 from new webview keeps status loading.
+    nextWebview.emitGuestMessage({
+      type: 'ready',
+      state: makeSnapshot({ currentTime: 0, readyState: 0, videoWidth: 0, videoHeight: 0 }),
+    })
+    await flush()
+    expect(engine.getState().official.status).toBe('loading')
+
+    // Genuine playable snapshot transitions status to ready.
+    nextWebview.emitGuestMessage({
+      type: 'state',
+      state: makeSnapshot({ currentTime: 7, readyState: 3, videoWidth: 1920, videoHeight: 1080 }),
+    })
+    await flush()
+    expect(engine.getState().official.status).toBe('ready')
+    expect(engine.getState().official.currentTime).toBe(7)
   })
 })

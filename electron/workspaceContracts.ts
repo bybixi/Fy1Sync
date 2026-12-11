@@ -132,7 +132,7 @@ export function createEmptyWorkspaceSlots(): Record<SourceRole, WorkspaceSlotSna
 const ROOM_PLATFORMS = new Set<string>(['douyu', 'bilibili', 'huya', 'douyin'])
 const PLATFORMS = new Set<string>(['youtube', 'twitch', 'douyu', 'bilibili', 'huya', 'douyin', 'direct', 'file', 'test'])
 const SLOT_STATUSES = new Set<string>(['empty', 'loading', 'ready', 'error'])
-const MEDIA_KINDS = new Set<string>(['hls', 'progressive', 'file', 'test'])
+const MEDIA_KINDS = new Set<string>(['hls', 'progressive', 'file', 'test', 'youtube-web'])
 
 function plainObject(raw: unknown): raw is Record<string, unknown> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false

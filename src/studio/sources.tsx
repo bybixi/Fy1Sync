@@ -347,7 +347,8 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
   const finishAttachment = useCallback(async (role: SourceRole, generation: number, request: object): Promise<boolean> => {
     const current = () => generation === session.sourceRevision(role) && loads.current[role] === request
     if (!current()) return false
-    const status = () => session.engine.getState()[role].status
+    const roleState = () => session.engine.getState()[role]
+    const status = () => roleState().status
     if (status() === 'error') return false
     if (status() !== 'empty') play()
     if (status() !== 'loading') return true
@@ -357,7 +358,13 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         if (!current()) finish(false)
         else if (status() !== 'loading') finish(status() !== 'error')
       })
-      const timer = setTimeout(() => finish(current() && status() !== 'error'), 15_000)
+      const timer = setTimeout(() => {
+        const state = roleState()
+        const ok = state.descriptor?.kind === 'youtube-web'
+          ? state.status === 'ready'
+          : state.status !== 'error'
+        finish(current() && ok)
+      }, 15_000)
     })
   }, [play, session])
 
@@ -550,10 +557,12 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
           const attached = await finishAttachment(role, generation, request)
           if (generation !== session.sourceRevision(role) || loads.current[role] !== request) return false
           if (attached) return true
-          const webError = session.engine.getState()[role].error
+          const webState = session.engine.getState()[role]
+          const webError = webState.error
+          const webTimedOut = !webError && webState.status === 'loading'
           const webErrorCode = typeof (webError?.detail as { code?: unknown } | undefined)?.code === 'string'
             ? (webError?.detail as { code: string }).code
-            : undefined
+            : (webTimedOut ? 'player-timeout' : undefined)
           if (webErrorCode === 'login-required') {
             patch(role, {
               problem: {
@@ -569,9 +578,12 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
             return false
           }
           if (youtubeMode === 'browser') {
+            if (webTimedOut && webState.descriptor?.kind === 'youtube-web') {
+              session.unloadSource(role)
+            }
             patch(role, {
               problem: {
-                message: webError?.message || 'YouTube 官网播放器载入失败，请重试',
+                message: webError?.message || (webTimedOut ? 'YouTube 官网播放器启动超时，请重试或切换为原生缓冲模式' : 'YouTube 官网播放器载入失败，请重试'),
                 code: webErrorCode ?? 'playback-error',
                 platform: 'youtube',
                 ...(webError?.detail ? { detail: errorDetails(webError) } : {}),
@@ -579,9 +591,13 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
             })
             return false
           }
-          void apiClient.stopYouTubeWebPlayer(role).catch(() => {})
+          if (webState.descriptor?.kind === 'youtube-web') {
+            session.unloadSource(role)
+          } else {
+            void apiClient.stopYouTubeWebPlayer(role).catch(() => {})
+            session.endSourceChange(role, generation)
+          }
           session.notice('info', 'YouTube 官网播放器载入失败，已自动切换为原生缓冲模式')
-          session.endSourceChange(role, generation)
           generation = session.beginSourceChange(role)
         } else if (youtubeMode === 'browser') {
           const failed = !prepared.ok ? prepared : { code: 'upstream-error', message: '无法启动 YouTube 官网播放器' }

@@ -471,8 +471,12 @@ export class MediaEngine {
       segmentDuration: timebase?.kind === 'live' ? runtime.segmentDuration : null,
       partTargetDuration: timebase?.kind === 'live' ? runtime.partTargetDuration : null,
       // Metadata arriving is what turns a loading source into a usable one.
+      // For `youtube-web`, require non-zero video dimensions (or firstFrame) so a blocked
+      // page cannot falsely leave `'loading'` without picture.
       status:
-        previous.status === 'loading' && target.readyState >= HAVE_METADATA
+        previous.status === 'loading'
+        && target.readyState >= HAVE_METADATA
+        && (!runtime.webAttachment || target.videoWidth > 0 || previous.firstFrame)
           ? 'ready'
           : previous.status,
     })
@@ -1074,6 +1078,9 @@ export class MediaEngine {
       runtime.element.muted = runtime.webAttachment.video.muted
       runtime.webAttachment.destroy()
       runtime.webAttachment = null
+      // Clear the retiring `<webview>` node so a reload/switch never binds the new
+      // attachment to the outgoing element before React mounts the newly keyed `<webview>`.
+      runtime.webviewElement = null
     } else {
       runtime.attachment?.destroy()
     }
@@ -1092,6 +1099,7 @@ export class MediaEngine {
     runtime.generation += 1
     runtime.observationRevision++
     this.teardown(role)
+    runtime.webviewElement = null
     runtime.hadUnsettledSeek = false
     runtime.continuity = null
     runtime.discontinuities = 0

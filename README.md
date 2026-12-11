@@ -7,6 +7,9 @@
   自动算出两路直播差了几秒, 把快的那一路延后, 让画面, 解说和弹幕落在同一时刻.
 </p>
 
+> **Fork 增强版说明（[bybixi/Fy1Sync](https://github.com/bybixi/Fy1Sync)）**：本分支基于上游 [Fy1ng/Fy1Sync](https://github.com/Fy1ng/Fy1Sync) `v0.8.0` 构建，新增 **YouTube 官网播放器（浏览器模式）**，在看 YouTube 直播时可自动切换至 Electron 加固内嵌官网 Web 播放器，绕开 `TVHTML5` 代理单线限速，实现 4K60 满速起播、即时切画质，并完整保留弹幕叠加、主播摄像头小窗、DVR 回退对齐、倍速追帧与自动对齐功能。
+> - **Fork 构建下载**：前往 [bybixi/Fy1Sync Releases](https://github.com/bybixi/Fy1Sync/releases/latest) 下载 `Fy1Sync-0.8.0-*` 安装包（已通过 GitHub Actions 全平台构建与测试）。
+
 <p align="center">
   <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.8.0/Fy1Sync-0.8.0-win-x64-nsis.exe"><img src="https://img.shields.io/badge/Windows%20%E5%AE%89%E8%A3%85%E7%89%88-.exe%20%E7%9B%B4%E9%93%BE%E4%B8%8B%E8%BD%BD-6fd3a8?style=for-the-badge&labelColor=18181b" alt="下载 Windows 安装包 (.exe)"></a>
   <a href="https://github.com/Fy1ng/Fy1Sync/releases/download/v0.8.0/Fy1Sync-0.8.0-win-x64-portable.zip"><img src="https://img.shields.io/badge/Windows%20%E5%85%8D%E5%AE%89%E8%A3%85-.zip%20%E4%BE%BF%E6%90%BA%E7%89%88-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 Windows 便携包 (.zip)"></a><br>
@@ -177,7 +180,7 @@ Fy1Sync 把这两路直播放进同一个播放器:
 | 哔哩哔哩 | 可以 | 可以看; 登录后可以发送文字弹幕与表情 | 可选 |
 | 虎牙 | 可以 | 可以看; 登录后可以发送普通文字弹幕 | 可选 |
 | 抖音 | 可以 | 可以看; 登录后可以发送文字弹幕 | 可选 |
-| YouTube | 可以 (仅直播) | 暂不支持 | 可选 |
+| YouTube | 可以 (仅直播, 默认优先官网播放器满速拉流, 也可切原生缓冲) | 暂不支持 | 可选 |
 | Twitch | 可以 | 暂不支持 | 可选 |
 
 - 两路可以来自不同平台, 比如 YouTube 的官方画面配斗鱼的解说.
@@ -272,6 +275,17 @@ Fy1Sync 把这两路直播放进同一个播放器:
 <br>
 
 先确认它正在直播, 并且在浏览器里能正常观看. 会员专享的直播需要先登录对应平台; 有地区限制的直播取决于你的网络. 仍然不行的话, 到 **设置 → 通用 → 取流工具** 里 **导出诊断报告**, 附在 [Issue](https://github.com/Fy1ng/Fy1Sync/issues) 里. 报告只保存到你的电脑, 不会自动上传.
+
+</details>
+
+<details>
+<summary>YouTube 官网播放器（浏览器模式）怎么用? 有哪些注意点?</summary>
+
+<br>
+
+- **自动启用**: 在 **设置 → 通用 → 网络** 中新增 **YouTube 播放模式**，默认选择 **自动（优先官网）**。载入 YouTube 直播时会自动使用内嵌官网 Web 播放器（直接走 Chromium Web SABR + HTTP/2 + 硬件解码，复用你已配置的代理和 YouTube 登录态）；若遇到异常则自动回退到原生 `yt-dlp + ffmpeg` 缓冲模式。
+- **随时一键切换**: 点击播放器底部清晰度菜单顶部的 **网页播放器 / 原生缓冲** 即可在线切换；若偶尔需要手动点击 YouTube 页面提示，可点顶栏 **网页交互** 按钮（按 `Esc` 退出）。
+- **能力差异**: 弹幕叠加、解说摄像头小窗、画面匹配自动对齐、DVR 回退与倍速同步、截图/GIF 均可正常使用；**局域网投屏（DLNA）** 与 **将 YouTube 自身作为副画面独立弹出** 依赖本地盘缓冲，需要时可一键切回 **原生缓冲** 模式。
 
 </details>
 

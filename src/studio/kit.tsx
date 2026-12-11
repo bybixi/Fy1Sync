@@ -138,13 +138,16 @@ export function useSlidingIndicator(
  * Its content mounts only while open. `anchor` places a panel opened from code (no trigger
  * pointing at it) against that element.
  */
-export function Popover({ id, open, onOpen, onClose, anchor = null, instantClose = false, className = '', children, label }: {
+export function Popover({ id, open, onOpen, onClose, anchor = null, anchorRef, mode = 'auto', instantClose = false, className = '', children, label }: {
   id?: string
   open: boolean
   /** The browser opened it, from a trigger whose `popoverTarget` names this `id`. */
   onOpen?: () => void
   onClose: () => void
   anchor?: HTMLElement | null
+  anchorRef?: React.RefObject<HTMLElement | null>
+  /** `manual` keeps the popover open underneath modal `<dialog>` sheets (e.g. LiveSearchSheet) while still dismissing on Escape or outside clicks when no dialog is above it. */
+  mode?: 'auto' | 'manual'
   /** Skip the exit-transition hold (e.g. when a virtualized anchor has already detached from DOM). */
   instantClose?: boolean
   className?: string
@@ -152,6 +155,8 @@ export function Popover({ id, open, onOpen, onClose, anchor = null, instantClose
   children: React.ReactNode
 }): React.ReactNode {
   const ref = useRef<HTMLDivElement | null>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
   // Retain children for the short native discrete exit transition so the popover fades out with
   // its content intact rather than flashing an empty box; remount fresh on every open via `openSeq`.
   const [lifecycle, setLifecycle] = useState<{ prevOpen: boolean; closing: boolean; openSeq: number }>({
@@ -177,9 +182,53 @@ export function Popover({ id, open, onOpen, onClose, anchor = null, instantClose
     const node = ref.current
     if (!node || !NATIVE_POPOVER) return
     const shown = node.matches(':popover-open')
-    if (open && !shown) node.showPopover(anchor ? { source: anchor } : undefined)
+    const effectiveAnchor = anchor ?? anchorRef?.current ?? null
+    if (open && !shown) node.showPopover(effectiveAnchor ? { source: effectiveAnchor } : undefined)
     else if (!open && shown) node.hidePopover()
-  }, [open, anchor])
+  }, [open, anchor, anchorRef])
+
+  useEffect(() => {
+    if (!open || mode !== 'manual') return
+    const hasOpenAutoPopover = (): boolean => {
+      if (!NATIVE_POPOVER) return false
+      try {
+        return document.querySelector('[popover=""]:popover-open, [popover="auto" i]:popover-open, [popover="hint" i]:popover-open') !== null
+      } catch {
+        return false
+      }
+    }
+    const escapedId = id
+      ? (typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&'))
+      : null
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (document.querySelector('dialog[open]') || hasOpenAutoPopover()) return
+      event.preventDefault()
+      event.stopPropagation()
+      onCloseRef.current()
+    }
+    const onPointerDown = (event: PointerEvent): void => {
+      const node = ref.current
+      const target = event.target
+      if (!node || !(target instanceof Node)) return
+      if (node.contains(target)) return
+      if (document.querySelector('dialog[open]') || hasOpenAutoPopover()) return
+      if (target instanceof Element) {
+        if (target.closest('.pop')) return
+        if (target.closest('[data-keep-manual-popover="true"]')) return
+        if (escapedId && target.closest(`[popovertarget="${escapedId}"]`)) return
+      }
+      const triggerNode = anchor ?? anchorRef?.current ?? null
+      if (triggerNode?.contains(target)) return
+      onCloseRef.current()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('pointerdown', onPointerDown, true)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('pointerdown', onPointerDown, true)
+    }
+  }, [anchor, anchorRef, id, mode, open])
 
   useEffect(() => {
     if (open || !closing) return
@@ -192,7 +241,7 @@ export function Popover({ id, open, onOpen, onClose, anchor = null, instantClose
   const mounted = open || closing
   return (
     // Without native popovers (jsdom) the attribute alone would hide the panel for good.
-    <div ref={ref} id={id} popover={NATIVE_POPOVER ? 'auto' : undefined} className={`pop ${className}`.trim()} role="dialog" aria-label={label}
+    <div ref={ref} id={id} popover={NATIVE_POPOVER ? mode : undefined} className={`pop ${className}`.trim()} role="dialog" aria-label={label}
       data-open={open || undefined}
       data-popover-open={open ? 'true' : undefined}
       inert={!open && closing ? true : undefined}
@@ -206,7 +255,7 @@ export function Popover({ id, open, onOpen, onClose, anchor = null, instantClose
         if (shown && !open) onOpen?.()
         else if (!shown && open) onClose()
       }}
-      onKeyDown={NATIVE_POPOVER ? undefined : (event) => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
+      onKeyDown={NATIVE_POPOVER || mode === 'manual' ? undefined : (event) => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
       {mounted && <Fragment key={openSeq}>{children}</Fragment>}
     </div>
   )
@@ -793,6 +842,8 @@ const PATHS = {
   close: <path d="m6.5 6.5 11 11m0-11-11 11" />,
   collapseRight: <><path d="M5 12h10M11 7.5 15.5 12 11 16.5" /><path d="M19 5.5v13" /></>,
   expandLeft: <><path d="M15.5 12h-10M9.5 7.5 5 12l4.5 4.5" /><path d="M19 5.5v13" /></>,
+  collapseUp: <><path d="M12 19V9M7.5 13 12 8.5 16.5 13" /><path d="M5.5 5h13" /></>,
+  expandDown: <><path d="M12 8.5v10M7.5 14.5 12 19l4.5-4.5" /><path d="M5.5 5h13" /></>,
   tune: <path d="M4 7.5h9M17 7.5h3M4 16.5h3M11 16.5h9M15 5.5v4M9 14.5v4" />,
   swap: <path d="M7 8.5h11l-3-3M17 15.5H6l3 3" />,
   chevron: <path d="m7.5 10 4.5 4.5 4.5-4.5" />,
@@ -820,13 +871,18 @@ const PATHS = {
   enter: <path d="M20 4v7a4 4 0 0 1-4 4H4M9 10l-5 5 5 5" />,
   trophy: <path d="M8 4.5h8v4.2a4 4 0 0 1-8 0V4.5ZM8 6H4.8a3 3 0 0 0 3.3 4M16 6h3.2a3 3 0 0 1-3.3 4M12 12.7V16M8.5 19.5h7M10 16h4v3.5h-4Z" />,
   smile: <><circle cx="12" cy="12" r="8.5" /><path d="M8.8 14.4a4.2 4.2 0 0 0 6.4 0" /><circle cx="9.2" cy="10" r="1" fill="currentColor" stroke="none" /><circle cx="14.8" cy="10" r="1" fill="currentColor" stroke="none" /></>,
-  grip: <><circle cx="9" cy="6.5" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="6.5" r="1.2" fill="currentColor" stroke="none" /><circle cx="9" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none" /><circle cx="9" cy="17.5" r="1.2" fill="currentColor" stroke="none" /><circle cx="15" cy="17.5" r="1.2" fill="currentColor" stroke="none" /></>,
+  grip: <><rect x="7.5" y="4.5" width="3" height="3" rx="1.5" fill="currentColor" stroke="none" /><rect x="13.5" y="4.5" width="3" height="3" rx="1.5" fill="currentColor" stroke="none" /><rect x="7.5" y="10.5" width="3" height="3" rx="1.5" fill="currentColor" stroke="none" /><rect x="13.5" y="10.5" width="3" height="3" rx="1.5" fill="currentColor" stroke="none" /><rect x="7.5" y="16.5" width="3" height="3" rx="1.5" fill="currentColor" stroke="none" /><rect x="13.5" y="16.5" width="3" height="3" rx="1.5" fill="currentColor" stroke="none" /></>,
   arrowUp: <path d="m7.5 14 4.5-4.5 4.5 4.5" />,
   arrowDown: <path d="m7.5 10 4.5 4.5 4.5-4.5" />,
   home: <><path d="M4.5 10.5 12 4.5l7.5 6" /><path d="M6.5 9.5v9a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-9" /><path d="M10 19.5v-5.5h4v5.5" /></>,
   gift: <><rect x="3.5" y="8.5" width="17" height="3.5" rx="0.8" /><path d="M5 12v7a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19v-7M12 8.5v12M12 8.5H8.8a2.2 2.2 0 1 1 0-4.4C11 4.1 12 8.5 12 8.5Zm0 0h3.2a2.2 2.2 0 1 0 0-4.4C13 4.1 12 8.5 12 8.5Z" /></>,
   send: <path d="M20 4 11 13M20 4l-6 16-3.2-6.8L4 10 20 4Z" />,
-  pin: <path d="M14.5 4.5 19.5 9.5l-2 2-1.5-.5-3.5 3.5.5 2.5-1.5 1.5-3.5-3.5-3.5 3.5M9.5 11.5 6 8l1.5-1.5 2.5.5 3.5-3.5-.5-1.5 1.5-1.5" />,
+  pin: <g transform="rotate(42 12 12)"><path d="M9 5h6l-.8 5.4 2.3 2.1v1.5H7.5v-1.5l2.3-2.1L9 5Z" /><path d="M12 14v6.5" /></g>,
+  pinFilled: <g transform="rotate(42 12 12)"><path d="M9 5h6l-.8 5.4 2.3 2.1v1.5H7.5v-1.5l2.3-2.1L9 5Z" fill="currentColor" /><path d="M12 14v6.5" /></g>,
+  search: <><circle cx="11" cy="11" r="6.5" /><path d="m16 16 4.5 4.5" /></>,
+  splitRight: <><rect x="3.5" y="4.5" width="17" height="15" rx="1.6" /><path d="M12 4.5v15" /></>,
+  splitDown: <><rect x="3.5" y="4.5" width="17" height="15" rx="1.6" /><path d="M3.5 12h17" /></>,
+  layout: <><rect x="3.5" y="4.5" width="17" height="15" rx="1.6" /><path d="M12 4.5v15M12 12h8.5" /></>,
 } as const
 
 export type IconName = keyof typeof PATHS

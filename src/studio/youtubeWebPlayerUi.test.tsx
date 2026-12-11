@@ -12,6 +12,7 @@ import { PipButton } from './PipButton'
 import { QualityMenu } from './QualityMenu'
 import { useSecondaryPopout } from './SecondaryPopout'
 import { SettingsSheet } from './SettingsSheet'
+import { LiveSearchSheet } from './search/LiveSearchSheet'
 import { SourceLoaderProvider } from './sources'
 import { Studio } from './Studio'
 import { CaptureControls } from './capture/Capture'
@@ -425,5 +426,114 @@ describe('YouTube Official Web Player Studio UI (WP-4)', () => {
     const { clone } = cloneVisualSubtree(wrapper)
     expect(clone.querySelector('webview')).toBeNull()
     expect(clone.querySelector('span')).not.toBeNull()
+  })
+
+  it('keeps the exact same <webview> mounted when moving a secondary youtube-web stream into v0.9.0 split-screen', async () => {
+    const session = makeSession()
+    await session.loadSource('official', makeYouTubeWebDescriptor('official'))
+    await session.loadSource('commentary', {
+      kind: 'test',
+      url: '/test-sources/commentary.mp4',
+      input: 'commentary',
+      label: '解说',
+      loop: true,
+      viaProxy: false,
+      platform: 'test',
+    })
+    act(() => {
+      session.swapRoles()
+      session.flush()
+    })
+
+    const { container } = render(
+      <SessionProvider session={session}>
+        <Studio />
+      </SessionProvider>,
+    )
+
+    const layer = container.querySelector('.youtube-webview-layer')!
+    const slotBefore = layer.querySelector('.youtube-webview-slot[data-role="official"]')
+    const webviewBefore = slotBefore?.querySelector('webview')
+    expect(webviewBefore).not.toBeNull()
+    expect(slotBefore?.getAttribute('data-placement')).toBe('pip')
+    expect(container.querySelector('.theater')?.getAttribute('data-pip-web-player')).toBe('true')
+
+    fireEvent.click(screen.getByRole('button', { name: '并入分屏' }))
+
+    await waitFor(() => {
+      expect(layer.querySelector('.youtube-webview-slot[data-role="official"]')?.getAttribute('data-placement')).toBe('split')
+    })
+    expect(layer.querySelector('.youtube-webview-slot[data-role="official"] webview')).toBe(webviewBefore)
+    expect(container.querySelector('.theater')?.getAttribute('data-secondary-split-web-player')).toBe('true')
+    expect(container.querySelector('.theater')?.hasAttribute('data-pip-web-player')).toBe(false)
+  })
+
+  it('routes LiveSearchSheet YouTube picks through loadInput() into youtube-web mode', async () => {
+    const session = makeSession()
+    const loadSource = vi.spyOn(session, 'loadSource').mockResolvedValue(undefined)
+    const prepare = vi.spyOn(apiClient, 'prepareYouTubeWebPlayer').mockResolvedValue({
+      ok: true,
+      value: {
+        url: 'https://www.youtube.com/watch?v=live1234567',
+        partition: YOUTUBE_WEB_PLAYER_PARTITION,
+        loggedIn: false,
+        videoId: 'live1234567',
+      },
+    })
+    vi.spyOn(apiClient, 'feature').mockImplementation(async (method) => {
+      if (method === 'listSavedRooms') return { ok: true, value: [] } as never
+      if (method === 'searchLiveRooms') {
+        return {
+          ok: true,
+          value: {
+            query: 'PGL',
+            searchedAt: Date.now(),
+            items: [
+              {
+                id: 'youtube:live1234567',
+                platform: 'youtube',
+                roomId: 'live1234567',
+                displayRoom: '@PGL',
+                url: 'https://www.youtube.com/watch?v=live1234567',
+                nickname: 'PGL',
+                title: 'PGL Major Official Stream',
+                category: 'CS2',
+                status: 'live',
+                viewerCount: 120000,
+                viewerText: '12万',
+                coverUrl: null,
+                avatarUrl: null,
+                relevanceRank: 0,
+              },
+            ],
+            platforms: [{ platform: 'youtube', ok: true, count: 1 }],
+          },
+        } as never
+      }
+      return { ok: true, value: {} } as never
+    })
+
+    render(
+      <SessionProvider session={session}>
+        <SourceLoaderProvider>
+          <LiveSearchSheet targetRole="official" onClose={() => {}} />
+        </SourceLoaderProvider>
+      </SessionProvider>,
+    )
+
+    const input = screen.getByRole('searchbox')
+    fireEvent.change(input, { target: { value: 'PGL' } })
+    fireEvent.submit(input.closest('form')!)
+
+    const watchBtn = await screen.findByRole('button', { name: '载入画面' })
+    fireEvent.click(watchBtn)
+
+    await waitFor(() => expect(prepare).toHaveBeenCalledWith('official', 'https://www.youtube.com/watch?v=live1234567'))
+    await waitFor(() => expect(loadSource).toHaveBeenCalledWith('official', expect.objectContaining({
+      kind: 'youtube-web',
+      url: 'https://www.youtube.com/watch?v=live1234567',
+      platform: 'youtube',
+      youtubeWebPartition: YOUTUBE_WEB_PLAYER_PARTITION,
+    })))
   })
 })

@@ -21,13 +21,17 @@ import type { YouTubeWebPlayerMethods } from './youtubeWebPlayerContracts'
 import type { HardwareAccelerationRecoveryResult, HardwareAccelerationState } from './startupGuard'
 
 export interface WindowState { maximized: boolean; fullscreen: boolean; focused: boolean; titleTag?: string }
+export interface ChatPopoutWindowState extends WindowState { alwaysOnTop: boolean }
 
 export interface DesktopMethods extends FeatureMethods, EmbeddedLoginMethods, BrowserImportMethods, YouTubeWebPlayerMethods {
   getDouyinSendState: { args: undefined | { refresh: true }; result: import('../src/core/douyinMessage').DouyinSendState }
   sendDouyinMessage: { args: import('../src/core/douyinMessage').DouyinMessageInput; result: import('../src/core/douyinMessage').DouyinMessageOutcome }
   getHuyaSendState: { args: undefined | { refresh: true }; result: import('../src/core/huyaMessage').HuyaSendState }
+  getHuyaDanmakuColors: { args: { room: string; refresh?: boolean }; result: import('../src/core/danmakuColor').DanmakuColorPalette }
   sendHuyaMessage: { args: import('../src/core/huyaMessage').HuyaMessageInput; result: import('../src/core/huyaMessage').HuyaMessageOutcome }
   getPlatformSendState: { args: { room: string; refresh?: true }; result: import('../src/core/bilibiliMessage').PlatformSendState }
+  getBilibiliDanmakuColors: { args: { room: string; refresh?: boolean }; result: import('../src/core/danmakuColor').DanmakuColorPalette }
+  setBilibiliDanmakuColor: { args: import('../src/core/bilibiliMessage').BilibiliSetColorInput; result: import('../src/core/bilibiliMessage').BilibiliSetColorOutcome }
   sendPlatformMessage: { args: import('../src/core/bilibiliMessage').PlatformMessageInput; result: import('../src/core/bilibiliMessage').PlatformMessageOutcome }
   windowControl: { args: { action: 'minimize' | 'toggle-maximize' | 'close' }; result: WindowState }
   getWindowState: { args: undefined; result: WindowState }

@@ -34,10 +34,17 @@ export interface PopoutControlOptions {
   onDock: () => void
 }
 
-export function SourceChip({ role, previewToggle = null, popoutControl = null }: {
+export interface SplitControlOptions {
+  active: boolean
+  onToggle: (inSplit: boolean) => void
+}
+
+export function SourceChip({ role, previewToggle = null, popoutControl = null, splitControl = null, onOpenSearch }: {
   role: SourceRole
   previewToggle?: PreviewToggleOptions | null
   popoutControl?: PopoutControlOptions | null
+  splitControl?: SplitControlOptions | null
+  onOpenSearch?: (role: SourceRole) => void
 }): React.ReactNode {
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
@@ -95,17 +102,19 @@ export function SourceChip({ role, previewToggle = null, popoutControl = null }:
         )}
       </button>
       <Popover {...panel.popover} className="source-pop" label={`${ROLE_LABEL[role]}片源`}>
-        <SourcePanel role={role} onDone={panel.close} previewToggle={previewToggle} popoutControl={popoutControl} />
+        <SourcePanel role={role} onDone={panel.close} previewToggle={previewToggle} popoutControl={popoutControl} splitControl={splitControl} onOpenSearch={onOpenSearch} />
       </Popover>
     </div>
   )
 }
 
-function SourcePanel({ role, onDone, previewToggle, popoutControl }: {
+function SourcePanel({ role, onDone, previewToggle, popoutControl, splitControl, onOpenSearch }: {
   role: SourceRole
   onDone: () => void
   previewToggle: PreviewToggleOptions | null
   popoutControl: PopoutControlOptions | null
+  splitControl: SplitControlOptions | null
+  onOpenSearch?: (role: SourceRole) => void
 }): React.ReactNode {
   const session = useSession()
   const snapshot = useSessionSnapshot()
@@ -247,6 +256,22 @@ function SourcePanel({ role, onDone, previewToggle, popoutControl }: {
       )}
       {directProblem && <p className="form-error" role="alert">{directProblem}</p>}
       <SourceIssue role={role} className="form-error" />
+      {onOpenSearch && (
+        <div className="row-split source-search-row">
+          <span className="muted">按主播或赛事找房</span>
+          <button
+            type="button"
+            className="btn-glass small"
+            onClick={() => {
+              onDone()
+              onOpenSearch(role)
+            }}
+          >
+            <Icon name="search" />
+            <span>搜索直播间</span>
+          </button>
+        </div>
+      )}
 
       {currentBuffer && (currentBuffer.failure || currentBuffer.state === 'failed') && (load.problem || (!load.busy && state.status === 'error' && state.error)) && (
         <div className="source-issue muted">
@@ -279,6 +304,21 @@ function SourcePanel({ role, onDone, previewToggle, popoutControl }: {
             )}
             <Switch label="" ariaLabel="显示小画面" checked={previewToggle.visible} onChange={previewToggle.onChange} />
           </span>
+        </div>
+      )}
+      {splitControl && (
+        <div className="row-split">
+          <span className="muted">{splitControl.active ? '副画面已并入分屏' : '分屏同屏'}</span>
+          <button
+            type="button"
+            className="btn-quiet small"
+            onClick={() => {
+              splitControl.onToggle(!splitControl.active)
+              onDone()
+            }}
+          >
+            {splitControl.active ? '移出分屏' : '并入分屏'}
+          </button>
         </div>
       )}
       {popoutControl && (

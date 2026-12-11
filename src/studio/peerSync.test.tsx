@@ -38,7 +38,7 @@ afterEach(() => {
 })
 
 describe('PeerSyncControl UI', () => {
-  it('renders dock trigger and lobby popover without custom relay input or auto-follow toggle in MVP', () => {
+  it('renders dock trigger and lobby popover without custom relay input', async () => {
     const engine = new MediaEngine()
     const session = new Session({ engine, storage: memoryStorage() })
     const controller = new PeerSyncController(session, { transport: noopTransport })
@@ -49,13 +49,40 @@ describe('PeerSyncControl UI', () => {
       </SessionProvider>,
     )
 
-    const trigger = screen.getByRole('button', { name: '好友对时' })
+    const trigger = screen.getByRole('button', { name: '好友同步' })
     fireEvent.click(trigger)
 
-    expect(screen.getByRole('button', { name: '创建对时房间' })).toBeInTheDocument()
-    expect(screen.getByLabelText('房间码')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '创建同步房间' })).toBeInTheDocument()
+    const codeInput = screen.getByLabelText('房间码')
+    expect(codeInput).toBeInTheDocument()
+    expect(codeInput).toHaveAttribute('inputmode', 'numeric')
+    expect(codeInput).toHaveAttribute('placeholder', '输入 6 位数字房间码')
     // MVP explicitly excludes custom relay address UI.
     expect(screen.queryByText(/自定义中转/)).toBeNull()
+
+    // Invalid mixed code or overlong code keeps join disabled and shows guidance.
+    const joinBtn = screen.getByRole('button', { name: '加入' })
+    expect(joinBtn).toBeDisabled()
+    fireEvent.change(codeInput, { target: { value: '12A456' } })
+    expect(joinBtn).toBeDisabled()
+    expect(screen.getByText('请输入 6 位数字房间码')).toBeInTheDocument()
+
+    // An invalid join draft must not mask create-room errors (e.g. empty nickname).
+    const nickInput = screen.getByPlaceholderText('输入房间昵称')
+    fireEvent.change(nickInput, { target: { value: '   ' } })
+    fireEvent.click(screen.getByRole('button', { name: '创建同步房间' }))
+    await waitFor(() => {
+      expect(screen.getByText('请先输入有效昵称')).toBeInTheDocument()
+    })
+    expect(screen.getByText('请输入 6 位数字房间码')).toBeInTheDocument()
+
+    // Leading-zero numeric code with separator and legacy v1 alphanumeric code both enable join.
+    fireEvent.change(codeInput, { target: { value: '012 345' } })
+    expect(joinBtn).toBeEnabled()
+    expect(screen.queryByText('请输入 6 位数字房间码')).toBeNull()
+
+    fireEvent.change(codeInput, { target: { value: 'k7m-3p9' } })
+    expect(joinBtn).toBeEnabled()
 
     controller.dispose()
     session.dispose()
@@ -100,28 +127,56 @@ describe('PeerSyncControl UI', () => {
     // StrictMode's initial mount->cleanup->remount on an idle controller must not spuriously disconnect.
     expect(invoke).not.toHaveBeenCalledWith('peerSyncDisconnect', undefined)
 
-    fireEvent.click(screen.getByRole('button', { name: '好友对时' }))
+    fireEvent.click(screen.getByRole('button', { name: '好友同步' }))
 
     const nickInput = screen.getByPlaceholderText('输入房间昵称')
     fireEvent.change(nickInput, { target: { value: '严格模式玩家' } })
 
-    fireEvent.click(screen.getByRole('button', { name: '创建对时房间' }))
+    fireEvent.click(screen.getByRole('button', { name: '创建同步房间' }))
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith('peerSyncConnect', undefined)
       expect(invoke).toHaveBeenCalledWith('peerSyncSend', { type: 'create_room', nickname: '严格模式玩家' })
     })
 
-    // Enter a 6-character room code and click "加入" to verify join_room IPC also works under StrictMode.
+    // Enter a 6-digit room code (with separator and leading zero) and click "加入" to verify normalized join_room IPC.
     const codeInput = screen.getByLabelText('房间码')
-    fireEvent.change(codeInput, { target: { value: '234567' } })
+    fireEvent.change(codeInput, { target: { value: '012-345' } })
     fireEvent.click(screen.getByRole('button', { name: '加入' }))
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith('peerSyncSend', {
         type: 'join_room',
-        roomCode: '234567',
+        roomCode: '012345',
         nickname: '严格模式玩家',
       })
     })
+
+    // Simulate joining a room and verify the room panel renders without any auto-follow switch.
+    for (const l of featureListeners) {
+      l({
+        topic: 'peer-sync',
+        data: {
+          kind: 'message',
+          message: {
+            type: 'room_joined',
+            roomCode: '234567',
+            memberId: 'm-1',
+            reconnectToken: 'tok-1',
+            hostId: 'm-1',
+            roomRevision: 1,
+            members: [{ memberId: 'm-1', nickname: '严格模式玩家', joinedAt: 1, connected: true, anchor: null }],
+          },
+        },
+      })
+    }
+    await waitFor(() => {
+      expect(screen.getByText('234567')).toBeInTheDocument()
+    })
+    expect(screen.getByRole('button', { name: '立即对齐' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '打标对齐' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '对齐最慢成员' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /画面复核|匹配画面中/ })).toBeNull()
+    expect(screen.queryByText(/自动跟随/)).toBeNull()
+    expect(screen.queryByRole('switch')).toBeNull()
 
     // Unmounting an active connected PeerSyncControl notifies main process to close the WebSocket.
     view.unmount()

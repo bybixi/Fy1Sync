@@ -5,14 +5,15 @@ import type { StreamSyncerBridge } from '../../../electron/contracts'
 import type { FeatureEvent } from '../../../electron/featureContracts'
 import type { OnlineUpdateItemState, OnlineUpdateState } from '../../../electron/onlineUpdateContracts'
 import type { ApiResult } from '../../app/apiClient'
-import { AppUpdateSettings } from './AppUpdate'
+import { AppUpdateSettings, StartupUpdatePrompt } from './AppUpdate'
+import { extractPrimaryReleaseNotes } from './releaseNotes'
 
 const empty: OnlineUpdateItemState = {
   phase: 'unavailable', version: null, notes: null, downloadedBytes: 0, totalBytes: null,
   message: '尚未读取签名清单.',
 }
 const base: OnlineUpdateState = {
-  phase: 'idle', source: 'github', availableSources: ['github', 'gitcode'], currentAppVersion: '0.2.0',
+  phase: 'idle', source: 'gitcode', availableSources: ['gitcode', 'github'], currentAppVersion: '0.2.0',
   checkedAt: null, application: empty, message: '手动检查签名更新.',
 }
 const available: OnlineUpdateState = {
@@ -157,11 +158,17 @@ describe('signed online update settings', () => {
   })
 
   it('reads local state on mount without checking, downloading or installing', async () => {
+    const initial = deferred<ApiResult<OnlineUpdateState>>()
+    handlers.set('getOnlineUpdateState', () => initial.promise)
     render(<AppUpdateSettings />)
+    const select = screen.getByRole('combobox', { name: '更新来源' })
+    expect(select).toHaveValue('gitcode')
+    expect(Array.from(select.querySelectorAll('option')).map(option => option.value)).toEqual(['gitcode', 'github'])
+    await act(async () => initial.resolve(success(structuredClone(base))))
     expect(await screen.findByText('0.2.0')).toBeInTheDocument()
     expect(screen.queryByText('通信接口版本')).toBeNull()
     expect(screen.queryByRole('button', { name: '回退界面' })).toBeNull()
-    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github')
+    expect(select).toHaveValue('gitcode')
     expect(screen.getByRole('button', { name: '检查更新' })).toBeEnabled()
     expect(invoke).toHaveBeenCalledExactlyOnceWith('getOnlineUpdateState', undefined)
     expect(screen.queryByRole('button', { name: /^更新到 / })).toBeNull()
@@ -174,13 +181,13 @@ describe('signed online update settings', () => {
     render(<AppUpdateSettings />)
     const select = await screen.findByRole('combobox', { name: '更新来源' })
     await waitFor(() => expect(select).toBeEnabled())
-    fireEvent.change(select, { target: { value: 'gitcode' } })
-    fireEvent.change(select, { target: { value: 'gitcode' } })
+    fireEvent.change(select, { target: { value: 'github' } })
+    fireEvent.change(select, { target: { value: 'github' } })
     expect(select).toBeDisabled()
-    expect(select).toHaveValue('github')
-    expect(calls('setOnlineUpdateSource')).toEqual([['setOnlineUpdateSource', { source: 'gitcode' }]])
-    await act(async () => saved.resolve(success({ ...base, source: 'gitcode' })))
     expect(select).toHaveValue('gitcode')
+    expect(calls('setOnlineUpdateSource')).toEqual([['setOnlineUpdateSource', { source: 'github' }]])
+    await act(async () => saved.resolve(success({ ...base, source: 'github' })))
+    expect(select).toHaveValue('github')
     expect(select).toBeEnabled()
     expect(calls('checkOnlineUpdate')).toHaveLength(0)
     expect(calls('downloadOnlineUpdate')).toHaveLength(0)
@@ -297,13 +304,13 @@ describe('signed online update settings', () => {
       errorDetail: { status: 404, statusText: 'Not Found' },
     }
     render(<AppUpdateSettings />)
-    expect(await screen.findByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://github.com/Fy1ng/Fy1Sync/releases')
+    expect(await screen.findByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://gitcode.com/Fy1ng/Fy1Sync/releases')
     const checked = deferred<ApiResult<OnlineUpdateState>>()
     handlers.set('checkOnlineUpdate', () => checked.promise)
     fireEvent.click(screen.getByRole('button', { name: '检查更新' }))
     expect(screen.queryByRole('link', { name: '从发布页下载完整应用' })).toBeNull()
-    await act(async () => checked.resolve(success({ ...current, source: 'gitcode' })))
-    expect(screen.getByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://gitcode.com/Fy1ng/Fy1Sync/releases')
+    await act(async () => checked.resolve(success({ ...current, source: 'github' })))
+    expect(screen.getByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://github.com/Fy1ng/Fy1Sync/releases')
   })
 
   it('does not invent usable sources for an unconfigured build', async () => {
@@ -313,7 +320,7 @@ describe('signed online update settings', () => {
     expect(screen.getByRole('button', { name: '检查更新' })).toBeDisabled()
     expect(screen.getByRole('combobox', { name: '更新来源' })).toBeDisabled()
     expect(screen.queryByRole('button', { name: /^更新到 / })).toBeNull()
-    expect(screen.getByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://github.com/Fy1ng/Fy1Sync/releases')
+    expect(screen.getByRole('link', { name: '从发布页下载完整应用' })).toHaveAttribute('href', 'https://gitcode.com/Fy1ng/Fy1Sync/releases')
     expect(invoke).toHaveBeenCalledTimes(1)
   })
 
@@ -321,10 +328,10 @@ describe('signed online update settings', () => {
     const initial = deferred<ApiResult<OnlineUpdateState>>()
     handlers.set('getOnlineUpdateState', () => initial.promise)
     render(<AppUpdateSettings />)
-    publish({ ...available, source: 'gitcode' })
-    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('gitcode')
+    publish({ ...available, source: 'github' })
+    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github')
     await act(async () => initial.resolve(success(base)))
-    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('gitcode')
+    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github')
     expect(update().getByRole('button', { name: '更新到 0.3.0' })).toBeEnabled()
   })
 
@@ -372,10 +379,10 @@ describe('signed online update settings', () => {
     handlers.set('setOnlineUpdateSource', () => ({ ok: false, code: 'save-failed', message: '来源未能保存.' }))
     render(<AppUpdateSettings />)
     await screen.findByText('0.2.0')
-    fireEvent.change(screen.getByRole('combobox', { name: '更新来源' }), { target: { value: 'gitcode' } })
+    fireEvent.change(screen.getByRole('combobox', { name: '更新来源' }), { target: { value: 'github' } })
     expect(await screen.findByRole('alert')).toHaveTextContent('来源未能保存.')
     await waitFor(() => expect(screen.getByRole('combobox', { name: '更新来源' })).toBeEnabled())
-    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github')
+    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('gitcode')
     expect(calls('checkOnlineUpdate')).toHaveLength(0)
     expect(calls('downloadOnlineUpdate')).toHaveLength(0)
   })
@@ -383,12 +390,12 @@ describe('signed online update settings', () => {
   it('ignores a previous StrictMode mount response and unsubscribes on unmount', async () => {
     const oldRead = deferred<ApiResult<OnlineUpdateState>>()
     let reads = 0
-    handlers.set('getOnlineUpdateState', () => ++reads === 1 ? oldRead.promise : success({ ...available, source: 'gitcode' }))
+    handlers.set('getOnlineUpdateState', () => ++reads === 1 ? oldRead.promise : success({ ...available, source: 'github' }))
     const view = render(<StrictMode><AppUpdateSettings /></StrictMode>)
-    await waitFor(() => expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('gitcode'))
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github'))
     expect(listeners.size).toBe(1)
     await act(async () => oldRead.resolve(success(base)))
-    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('gitcode')
+    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github')
     view.unmount()
     expect(listeners.size).toBe(0)
   })
@@ -413,7 +420,144 @@ describe('signed online update settings', () => {
     render(<AppUpdateSettings />)
     await screen.findByText('0.2.0')
     act(() => { for (const listener of listeners) listener({ topic: 'cs2-schedule', data: { type: 'logos-updated' } }) })
-    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('github')
+    expect(screen.getByRole('combobox', { name: '更新来源' })).toHaveValue('gitcode')
     expect(invoke).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('startup and periodic update prompt', () => {
+  function emitStartupUpdate(state: OnlineUpdateState) {
+    act(() => {
+      for (const listener of listeners) listener({ topic: 'startup-update', data: state })
+    })
+  }
+
+  it('extracts primary changelog highlights while stripping boilerplate delivery sections', () => {
+    const blocks = extractPrimaryReleaseNotes([
+      '# Fy1Sync 0.8.0',
+      '',
+      '## 更新内容',
+      '',
+      '- 品牌视觉与界面交互焕新:',
+      '  - 重绘暗色电竞工作室风格应用图标.',
+      '  - 新增悬浮 **快捷发弹幕** 栏与 `Alt+I` 统计浮窗.',
+      '- 优化直播追帧稳定性.',
+      '',
+      '## 更新方式',
+      '',
+      'Windows x64 安装版可在启动提示中查看新版.',
+    ].join('\n'))
+
+    expect(blocks).toEqual([
+      {
+        kind: 'list',
+        items: [
+          {
+            text: '品牌视觉与界面交互焕新:',
+            children: [
+              '重绘暗色电竞工作室风格应用图标.',
+              '新增悬浮 **快捷发弹幕** 栏与 `Alt+I` 统计浮窗.',
+            ],
+          },
+          {
+            text: '优化直播追帧稳定性.',
+            children: [],
+          },
+        ],
+      },
+    ])
+  })
+
+  it('preserves meaningful extra sections such as upgrade notices', () => {
+    const blocks = extractPrimaryReleaseNotes([
+      '## 更新内容',
+      '',
+      '- 恢复默认单窗口播放.',
+      '',
+      '## 从 0.7.0 升级',
+      '',
+      '请先检查更新获取修复.',
+    ].join('\n'))
+
+    expect(blocks).toEqual([
+      { kind: 'list', items: [{ text: '恢复默认单窗口播放.', children: [] }] },
+      { kind: 'heading', text: '从 0.7.0 升级' },
+      { kind: 'paragraph', text: '请先检查更新获取修复.' },
+    ])
+  })
+
+  it('displays formatted primary release notes safely inside the modal and strips boilerplate', () => {
+    render(<StartupUpdatePrompt />)
+    emitStartupUpdate({
+      ...available,
+      application: {
+        ...available.application,
+        version: '0.9.0',
+        notes: [
+          '## 更新内容',
+          '',
+          '- 核心体验升级:',
+          '  - 新增 **30 分钟** 定时检查与 `Alt+I` 诊断浮窗',
+          '  - <script>window.__xss=1</script> 纯文本防御校验',
+          '',
+          '## 更新方式',
+          '',
+          'Windows x64 安装版请前往发布页或关于页下载.',
+        ].join('\n'),
+      },
+    })
+
+    const dialog = screen.getByRole('dialog', { name: '发现新版本' })
+    expect(within(dialog).getByText('0.2.0')).toBeInTheDocument()
+    expect(within(dialog).getByText('0.9.0')).toBeInTheDocument()
+    const notesRegion = within(dialog).getByRole('region', { name: '主要更新内容' })
+    expect(within(notesRegion).getByText('核心体验升级:')).toBeInTheDocument()
+    expect(within(notesRegion).getByText('30 分钟').tagName).toBe('STRONG')
+    expect(within(notesRegion).getByText('Alt+I').tagName).toBe('CODE')
+    expect(within(notesRegion).getByText(/<script>window\.__xss=1<\/script>/)).toBeInTheDocument()
+    expect(document.querySelector('script')).toBeNull()
+    expect(within(notesRegion).queryByText(/Windows x64 安装版请前往发布页/)).toBeNull()
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '稍后' }))
+    expect(screen.queryByRole('dialog', { name: '发现新版本' })).toBeNull()
+  })
+
+  it('omits the release notes box cleanly when notes are missing, blank, or boilerplate-only', () => {
+    render(<StartupUpdatePrompt />)
+    emitStartupUpdate({
+      ...available,
+      application: { ...available.application, version: '0.9.0', notes: '   ' },
+    })
+
+    const dialog = screen.getByRole('dialog', { name: '发现新版本' })
+    expect(within(dialog).getByText('0.9.0')).toBeInTheDocument()
+    expect(within(dialog).queryByRole('region', { name: '主要更新内容' })).toBeNull()
+
+    emitStartupUpdate({
+      ...available,
+      application: { ...available.application, version: '0.9.1', notes: '## 下载选择\n\n仅下载说明' },
+    })
+    expect(within(dialog).getByText('0.9.1')).toBeInTheDocument()
+    expect(within(dialog).queryByRole('region', { name: '主要更新内容' })).toBeNull()
+  })
+
+  it('preserves nested list hierarchy across blank lines and parses malformed long headings linearly', () => {
+    const blocks = extractPrimaryReleaseNotes([
+      '## 更新内容',
+      '',
+      '- 分组一:',
+      '',
+      '  - 子项一',
+      '',
+      '  - 子项二',
+    ].join('\n'))
+    expect(blocks).toEqual([
+      { kind: 'list', items: [{ text: '分组一:', children: ['子项一', '子项二'] }] },
+    ])
+
+    const malformed = `## ${' '.repeat(4000)}a\u2028b\n\n- 正常条目`
+    const parsed = extractPrimaryReleaseNotes(malformed)
+    expect(parsed).toHaveLength(2)
+    expect(parsed[1]).toEqual({ kind: 'list', items: [{ text: '正常条目', children: [] }] })
   })
 })

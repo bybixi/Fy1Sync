@@ -177,7 +177,7 @@ function huyaCodecRank(option: Pick<QualityOption, 'videoCodec' | 'hdr'>): numbe
 /**
  * Rank Huya qualities for automatic selection and 401/403 fallback:
  * skip VIP (and 4K/2160p unless `allow4k` is true) first; within primary tiers rank by
- * clarity/bitrate band first (when `allow4k`: 4K > 2K > original `0` / >=8M; conservatively:
+ * clarity/bitrate band first (when `preferHigherRes`: 4K > 2K > original `0` / >=8M; conservatively:
  * original `0` and >=8M share tier 5 so AVC/SDR outranks HDR HEVC), preferring
  * AVC > SDR HEVC > HDR HEVC only within the same clarity tier, and preserving
  * Huya's advertised bitrate order on ties.
@@ -187,11 +187,12 @@ export function orderHuyaFallbackQualities<T extends QualityOption>(
   excludedIds: ReadonlySet<string> = new Set(),
   includeRestricted = false,
   allow4k = false,
+  preferHigherRes = allow4k,
 ): T[] {
   const rankBucket = (items: readonly T[]): T[] => items
     .map((option, index) => ({ option, index }))
     .sort((a, b) =>
-      huyaClarityTier(b.option, allow4k) - huyaClarityTier(a.option, allow4k)
+      huyaClarityTier(b.option, preferHigherRes) - huyaClarityTier(a.option, preferHigherRes)
       || huyaCodecRank(b.option) - huyaCodecRank(a.option)
       || a.index - b.index,
     )

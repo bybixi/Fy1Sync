@@ -10,6 +10,7 @@ import { apiClient } from '../app/apiClient'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { Session } from '../app/session'
+import { DEFAULT_SETTINGS, SETTINGS_KEY } from '../app/settings'
 import { SessionProvider } from '../app/SessionContext'
 import type { StreamSyncerBridge } from '../../electron/contracts'
 import type { EmbeddedLoginState } from '../../electron/embeddedLoginContracts'
@@ -458,10 +459,71 @@ describe('the studio', () => {
     await flush()
     fireEvent.click(screen.getByRole('button', { name: '跳过' }))
     expect(screen.queryByRole('dialog', { name: '添加直播间' })).toBeNull()
-    // Nothing to align yet, so the nudges are off rather than silently doing nothing.
-    expect(screen.getByRole('button', { name: '回退画面' })).toBeDisabled()
+    // Manual alignment controls are hidden by default; auto-align stays disabled until both sides load.
+    expect(screen.queryByRole('button', { name: '回退画面' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '回退解说' })).toBeNull()
+    expect(screen.getByRole('button', { name: '准备中' })).toBeDisabled()
     fireEvent.click(screen.getByRole('button', { name: '添加直播间' }))
     expect(screen.getByRole('dialog', { name: '添加直播间' })).toBeInTheDocument()
+  })
+
+  it('hides manual adjustment controls by default, syncs both switches, and keeps keyboard nudging active while hidden', async () => {
+    const session = makeSession()
+    for (const role of ['official', 'commentary'] as const) {
+      await session.loadSource(role, { kind: 'test', url: `/test-sources/${role}.mp4`, input: role, label: role, loop: true, viaProxy: false, platform: 'test' })
+    }
+    session.flush()
+    const apply = vi.spyOn(session, 'applyOffset').mockResolvedValue({} as Awaited<ReturnType<Session['applyOffset']>>)
+    renderStudio(session)
+    await flush()
+
+    // Hidden by default in the dock, while keyboard shortcuts still nudge alignment.
+    expect(screen.queryByRole('group', { name: '对齐' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '回退画面' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '回退解说' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /未调整/ })).toBeNull()
+    expect(screen.getByRole('button', { name: '对齐选项' })).toBeInTheDocument()
+
+    fireEvent.keyDown(window, { code: 'Comma' })
+    await waitFor(() => expect(apply).toHaveBeenCalledWith(session.settings.largeStepSeconds))
+
+    // Turning on from 对齐选项 shows the manual adjustment capsule immediately.
+    fireEvent.click(screen.getByRole('button', { name: '对齐选项' }))
+    const menuToggle = screen.getByRole('switch', { name: /^显示手动调整按钮/ })
+    expect(menuToggle).not.toBeChecked()
+    await act(async () => { fireEvent.click(menuToggle) })
+    expect(menuToggle).toBeChecked()
+    expect(session.settings.showManualAdjustControls).toBe(true)
+    expect(screen.getByRole('group', { name: '对齐' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '回退画面' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '回退解说' })).toBeEnabled()
+    // Close 对齐选项 before opening 设置.
+    fireEvent.click(screen.getByRole('button', { name: '对齐选项' }))
+
+    // Opening 设置 -> 通用 -> 对齐 reflects the enabled state and turning it off hides the capsule and syncs back.
+    await act(async () => { session.updateSettings({ sidebarVisible: false }) })
+    fireEvent.click(screen.getByRole('button', { name: '设置' }))
+    const settingsDialog = screen.getByRole('dialog', { name: '设置' })
+    fireEvent.click(within(settingsDialog).getByRole('tab', { name: '通用' }))
+    fireEvent.click(within(settingsDialog).getByRole('tab', { name: '对齐' }))
+    const settingsToggle = within(settingsDialog).getByRole('switch', { name: /^显示手动调整按钮/ })
+    expect(settingsToggle).toBeChecked()
+    await act(async () => { fireEvent.click(settingsToggle) })
+    expect(settingsToggle).not.toBeChecked()
+    expect(session.settings.showManualAdjustControls).toBe(false)
+    fireEvent.click(within(settingsDialog).getByRole('button', { name: '关闭' }))
+
+    expect(screen.queryByRole('group', { name: '对齐' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '对齐选项' }))
+    expect(screen.getByRole('switch', { name: /^显示手动调整按钮/ })).not.toBeChecked()
+
+    // Cross-window settings updates (e.g. from StartWindow SettingsSheet) sync live via StorageEvent.
+    await act(async () => {
+      window.localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...DEFAULT_SETTINGS, showManualAdjustControls: true }))
+      window.dispatchEvent(new StorageEvent('storage', { key: SETTINGS_KEY }))
+    })
+    expect(screen.getByRole('group', { name: '对齐' })).toBeInTheDocument()
+    expect(screen.getByRole('switch', { name: /^显示手动调整按钮/ })).toBeChecked()
   })
 
   it('asks which platform a bare room number belongs to as soon as it is typed', async () => {
@@ -520,6 +582,7 @@ describe('the studio', () => {
 
   it('回退解说 holds the voice back and 回退画面 holds the picture back', async () => {
     const session = makeSession()
+    session.updateSettings({ showManualAdjustControls: true })
     // Both sides present: an offset only means something between two sources.
     for (const role of ['official', 'commentary'] as const) {
       void session.loadSource(role, { kind: 'test', url: `/test-sources/${role}.mp4`, input: role, label: role, loop: true, viaProxy: false, platform: 'test' })
@@ -1044,7 +1107,15 @@ describe('the studio', () => {
     await flush()
     const giftTrigger = screen.getByRole('button', { name: '礼物' })
 
-    // Opening 弹幕设置 then 礼物 closes 弹幕设置 cleanly.
+    // Opening 弹幕设置 then clicking blank space outside closes 弹幕设置 cleanly.
+    fireEvent.click(screen.getByRole('button', { name: '弹幕设置' }))
+    await flush()
+    expect(screen.getByRole('complementary', { name: '弹幕设置' })).toBeInTheDocument()
+    fireEvent.pointerDown(document.body)
+    await flush()
+    expect(screen.queryByRole('complementary', { name: '弹幕设置' })).toBeNull()
+
+    // Opening 弹幕设置 then 礼物 closes 弹幕设置 cleanly; clicking blank space outside closes 礼物.
     fireEvent.click(screen.getByRole('button', { name: '弹幕设置' }))
     await flush()
     expect(screen.getByRole('complementary', { name: '弹幕设置' })).toBeInTheDocument()
@@ -1052,6 +1123,14 @@ describe('the studio', () => {
     fireEvent.click(giftTrigger)
     await flush()
     expect(screen.queryByRole('complementary', { name: '弹幕设置' })).toBeNull()
+    expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
+
+    fireEvent.pointerDown(document.body)
+    await flush()
+    expect(screen.queryByRole('complementary', { name: '斗鱼礼物' })).toBeNull()
+
+    fireEvent.click(giftTrigger)
+    await flush()
     expect(screen.getByRole('complementary', { name: '斗鱼礼物' })).toBeInTheDocument()
 
     // Single-key shortcuts are suppressed while 斗鱼礼物 is open.
@@ -1150,7 +1229,6 @@ describe('the studio', () => {
     }) as StreamSyncerBridge['invoke'])
 
     const session = makeSession()
-    session.updateSettings({ douyuWrites: true })
     for (const role of ['official', 'commentary'] as const) {
       await session.loadSource(role, { kind: 'progressive', url: `https://example.test/${role}.mp4`,
         input: `${role}.mp4`, label: role, loop: false, viaProxy: false })
@@ -1410,6 +1488,7 @@ describe('the studio', () => {
 
   it('says which side waits, not a signed number', async () => {
     const session = makeSession()
+    session.updateSettings({ showManualAdjustControls: true })
     renderStudio(session)
     await flush()
     expect(screen.getByRole('button', { name: /未调整/ })).toBeInTheDocument()
@@ -1619,5 +1698,94 @@ describe('the studio', () => {
     expect(session.engine.element('official').muted).toBe(false)
     expect(session.settings.muted.official).toBe(false)
     expect(screen.getByRole('button', { name: '画面静音' })).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  it('places a collapse button to the left of 收藏直播间, collapses/expands the upper toolbar, closes open topbar popovers, and persists state', async () => {
+    window.localStorage.removeItem('stream-syncer:topbar-collapsed')
+    try {
+      const session = makeSession()
+      const { container, unmount } = renderStudio(session)
+      await flush()
+      fireEvent.click(screen.getByRole('button', { name: '跳过' }))
+      await flush()
+
+      const topbar = container.querySelector('header.topbar') as HTMLElement
+      const sources = topbar.querySelector('.topbar-sources') as HTMLElement
+      const directButtons = Array.from(sources.children).filter((el): el is HTMLButtonElement => el.tagName === 'BUTTON')
+      const collapseIndex = directButtons.findIndex(btn => btn.getAttribute('aria-label') === '收起顶部工具栏')
+      const favIndex = directButtons.findIndex(btn => btn.getAttribute('aria-label') === '收藏直播间')
+      expect(collapseIndex).toBeGreaterThanOrEqual(0)
+      expect(favIndex).toBe(collapseIndex + 1)
+      expect(topbar).not.toHaveAttribute('data-collapsed')
+      expect(container.querySelector('.topbar-expand')).toBeNull()
+
+      // Open a topbar popover (同屏观看) then click collapse: popover closes and topbar collapses.
+      fireEvent.click(within(topbar).getByRole('button', { name: '同屏观看其他直播间' }))
+      const addStreamDialog = screen.getByRole('dialog', { name: '同屏观看' })
+      expect(addStreamDialog).toHaveAttribute('data-open', 'true')
+
+      fireEvent.click(directButtons[collapseIndex]!)
+      expect(topbar).toHaveAttribute('data-collapsed', 'true')
+      expect(topbar).toHaveAttribute('aria-hidden', 'true')
+      expect(topbar).toHaveAttribute('inert')
+      expect(addStreamDialog).not.toHaveAttribute('data-open')
+      expect(window.localStorage.getItem('stream-syncer:topbar-collapsed')).toBe('true')
+
+      const expandBtn = screen.getByRole('button', { name: '展开顶部工具栏' })
+      expect(expandBtn).toHaveClass('topbar-expand')
+      expect(expandBtn).toHaveAttribute('title', '展开顶部工具栏')
+
+      // Collapsed state persists across remount (`studio:entered` is already remembered so Intake does not block).
+      unmount()
+      const remounted = renderStudio(session)
+      await flush()
+      const remountedTopbar = remounted.container.querySelector('header.topbar') as HTMLElement
+      expect(remountedTopbar).toHaveAttribute('data-collapsed', 'true')
+      const remountedExpand = screen.getByRole('button', { name: '展开顶部工具栏' })
+
+      // Expanding restores the topbar and clears persisted collapse flag.
+      fireEvent.click(remountedExpand)
+      expect(remountedTopbar).not.toHaveAttribute('data-collapsed')
+      expect(remountedTopbar).not.toHaveAttribute('aria-hidden')
+      expect(remountedTopbar).not.toHaveAttribute('inert')
+      expect(remounted.container.querySelector('.topbar-expand')).toBeNull()
+      expect(window.localStorage.getItem('stream-syncer:topbar-collapsed')).toBeNull()
+    } finally {
+      window.localStorage.removeItem('stream-syncer:topbar-collapsed')
+    }
+  })
+
+  it('keeps the collapsed topbar expand handle visible while keyboard-focused during playback', async () => {
+    window.localStorage.removeItem('stream-syncer:topbar-collapsed')
+    vi.useFakeTimers()
+    try {
+      const session = makeSession()
+      const { container } = renderStudio(session)
+      await act(async () => {
+        await session.loadSource('official', {
+          kind: 'test', url: '/test-sources/official.mp4', input: 'official', label: 'official', loop: true, viaProxy: false, platform: 'test',
+        })
+        await session.setPlaying(true)
+        session.flush()
+      })
+      const dismissIntake = screen.queryByRole('button', { name: /^(跳过|开始观看)$/ })
+      if (dismissIntake) fireEvent.click(dismissIntake)
+
+      const theater = container.querySelector('main.theater') as HTMLElement
+      const collapseBtn = screen.getByRole('button', { name: '收起顶部工具栏' })
+      fireEvent.click(collapseBtn, { detail: 0 })
+
+      const expandBtn = screen.getByRole('button', { name: '展开顶部工具栏' })
+      fireEvent.focus(expandBtn)
+      await act(async () => { vi.advanceTimersByTime(4000) })
+      expect(theater).toHaveAttribute('data-chrome', 'on')
+
+      fireEvent.blur(expandBtn)
+      await act(async () => { vi.advanceTimersByTime(3500) })
+      expect(theater).toHaveAttribute('data-chrome', 'off')
+    } finally {
+      vi.useRealTimers()
+      window.localStorage.removeItem('stream-syncer:topbar-collapsed')
+    }
   })
 })

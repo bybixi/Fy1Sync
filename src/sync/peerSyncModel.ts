@@ -18,8 +18,6 @@ export const PEER_ANCHOR_STALE_MS = 10_000
 export const PEER_MIN_ADVANCE_ALL_SECONDS = 1.5
 export const PEER_MAX_PAUSE_WAIT_SECONDS = 45
 export const PEER_DRIFT_RECHECK_THRESHOLD_SECONDS = 0.4
-export const PEER_FOLLOW_MAX_RATE_ERROR_SECONDS = 3.0
-export const PEER_FOLLOW_MIN_FORWARD_BUFFER_SECONDS = 0.6
 /** Reject matches whose unconstrained free slope diverges wildly from nominal 1.0x live playback. */
 export const PEER_MAX_FREE_SLOPE_DEVIATION = 0.08
 const PEER_TRANSLATION_INLIER_FLOOR_SECONDS = 0.25
@@ -28,46 +26,6 @@ const PEER_TRANSLATION_INLIER_FLOOR_SECONDS = 0.25
 export function isContinuousPlaybackPosition(previous: number, current: number, elapsedMs: number, rate: number): boolean {
   const advance = current - previous
   return advance >= -0.25 && advance <= Math.max(0, elapsedMs) / 1000 * rate + 0.75
-}
-
-export type PeerFollowDecision =
-  | { kind: 'idle'; rate: 1 }
-  | { kind: 'nudge'; rate: number; direction: 'slow-down' | 'speed-up' }
-  | { kind: 'insufficient-forward-buffer'; rate: 1 }
-  | { kind: 'too-far'; rate: 1; leadSeconds: number }
-
-/**
- * Pure controller for optional gentle auto-follow (Phase 3).
- * Uses bounded uniform group rate adjustments [0.96, 1.04] inside (0.5s, 3.0s],
- * protects live edge headroom on catch-up, and never forces disruptive jumps > 3s.
- */
-export function computePeerFollowDecision(
-  leadSeconds: number,
-  forwardMarginSec: number,
-  options: { deadbandSec?: number; maxRateErrorSec?: number; minForwardBufferSec?: number } = {},
-): PeerFollowDecision {
-  const deadband = options.deadbandSec ?? PEER_ALIGNED_THRESHOLD_SECONDS
-  const maxErr = options.maxRateErrorSec ?? PEER_FOLLOW_MAX_RATE_ERROR_SECONDS
-  const minFwd = options.minForwardBufferSec ?? PEER_FOLLOW_MIN_FORWARD_BUFFER_SECONDS
-  if (!Number.isFinite(leadSeconds) || Math.abs(leadSeconds) <= deadband) {
-    return { kind: 'idle', rate: 1 }
-  }
-  if (Math.abs(leadSeconds) > maxErr) {
-    return { kind: 'too-far', rate: 1, leadSeconds }
-  }
-  if (leadSeconds > 0) {
-    // Ahead of reference: slow down gently [0.96, 0.99].
-    const delta = Math.max(0.01, Math.min(0.04, leadSeconds * 0.02))
-    const rate = Math.round((1 - delta) * 1000) / 1000
-    return { kind: 'nudge', rate, direction: 'slow-down' }
-  }
-  // Behind reference: speed up only if forward buffer headroom exists.
-  if (forwardMarginSec < minFwd) {
-    return { kind: 'insufficient-forward-buffer', rate: 1 }
-  }
-  const delta = Math.max(0.01, Math.min(0.04, Math.abs(leadSeconds) * 0.02))
-  const rate = Math.round((1 + delta) * 1000) / 1000
-  return { kind: 'nudge', rate, direction: 'speed-up' }
 }
 
 export interface LocalPeerMapping extends PeerRoomMappingPayload {
@@ -93,14 +51,52 @@ export interface MemberSyncEvaluation {
 export interface RoomSyncSummary {
   referenceMemberId: string | null
   referenceContentTime: number | null
+  /** Active playing reference member (prefers host when playing, otherwise first playing calibrated peer). */
+  playingReferenceMemberId: string | null
+  playingReferenceContentTime: number | null
   slowestMemberId: string | null
   slowestContentTime: number | null
+  fastestContentTime: number | null
+  activePlayingCount: number
   /** Shared safe maximum content time reachable by every active calibrated member without stalling. */
   commonMaxContentTime: number | null
   /** Shared advance headroom relative to `referenceContentTime` after deducting per-member lag. */
   commonForwardMarginSec: number
   canAdvanceAll: boolean
   members: MemberSyncEvaluation[]
+}
+
+export type SmartRoomAlignTarget =
+  | { kind: 'no-peers' }
+  | { kind: 'already-aligned' }
+  | { kind: 'align'; targetContentTime: number }
+
+/**
+ * Compute the optimal shared room content target across all online, fresh, calibrated, playing members:
+ * - Already within aligned threshold -> no-op
+ * - Otherwise picks the freshest point every active member can reach without stalling at live edge
+ *   (slow peers with forward buffer advance; live-edge slowest stays put; faster peers rewind).
+ */
+export function computeSmartRoomAlignTarget(
+  summary: RoomSyncSummary,
+  options: { alignedThresholdSec?: number; liveEdgeCushionSec?: number } = {},
+): SmartRoomAlignTarget {
+  const threshold = options.alignedThresholdSec ?? PEER_ALIGNED_THRESHOLD_SECONDS
+  const cushion = options.liveEdgeCushionSec ?? 0.3
+  if (summary.activePlayingCount < 2
+    || summary.slowestContentTime === null
+    || summary.fastestContentTime === null
+    || summary.commonMaxContentTime === null) {
+    return { kind: 'no-peers' }
+  }
+  if (summary.fastestContentTime - summary.slowestContentTime <= threshold) {
+    return { kind: 'already-aligned' }
+  }
+  const targetContentTime = Math.max(
+    summary.slowestContentTime,
+    Math.min(summary.fastestContentTime, summary.commonMaxContentTime - cushion),
+  )
+  return { kind: 'align', targetContentTime }
 }
 
 export type AlignExecutionPlan =
@@ -247,22 +243,43 @@ export function evaluateRoomSync(
     )
   }
 
-  let referenceMemberId: string | null = null
-  let referenceContentTime: number | null = null
-  const preferred = members.find(m => m.memberId === preferredRef && m.connected && extrapolated.get(m.memberId) !== null)
-  if (preferred) {
-    referenceMemberId = preferred.memberId
-    referenceContentTime = extrapolated.get(preferred.memberId)!.contentTime
+  let playingReferenceMemberId: string | null = null
+  let playingReferenceContentTime: number | null = null
+  const preferredPlaying = members.find(m =>
+    m.memberId === preferredRef && m.connected && Boolean(m.anchor?.playing) && extrapolated.get(m.memberId) !== null,
+  )
+  if (preferredPlaying) {
+    playingReferenceMemberId = preferredPlaying.memberId
+    playingReferenceContentTime = extrapolated.get(preferredPlaying.memberId)!.contentTime
   } else {
-    const fallback = members.find(m => m.connected && extrapolated.get(m.memberId) !== null)
-    if (fallback) {
-      referenceMemberId = fallback.memberId
-      referenceContentTime = extrapolated.get(fallback.memberId)!.contentTime
+    const fallbackPlaying = members.find(m =>
+      m.connected && Boolean(m.anchor?.playing) && extrapolated.get(m.memberId) !== null,
+    )
+    if (fallbackPlaying) {
+      playingReferenceMemberId = fallbackPlaying.memberId
+      playingReferenceContentTime = extrapolated.get(fallbackPlaying.memberId)!.contentTime
+    }
+  }
+
+  let referenceMemberId: string | null = playingReferenceMemberId
+  let referenceContentTime: number | null = playingReferenceContentTime
+  if (referenceMemberId === null) {
+    const preferred = members.find(m => m.memberId === preferredRef && m.connected && extrapolated.get(m.memberId) !== null)
+    if (preferred) {
+      referenceMemberId = preferred.memberId
+      referenceContentTime = extrapolated.get(preferred.memberId)!.contentTime
+    } else {
+      const fallback = members.find(m => m.connected && extrapolated.get(m.memberId) !== null)
+      if (fallback) {
+        referenceMemberId = fallback.memberId
+        referenceContentTime = extrapolated.get(fallback.memberId)!.contentTime
+      }
     }
   }
 
   let slowestMemberId: string | null = null
   let slowestContentTime: number | null = null
+  let fastestContentTime: number | null = null
   let commonMaxReachable = Infinity
   let activePlayingCount = 0
 
@@ -326,6 +343,9 @@ export function evaluateRoomSync(
         slowestContentTime = pos.contentTime
         slowestMemberId = member.memberId
       }
+      if (fastestContentTime === null || pos.contentTime > fastestContentTime) {
+        fastestContentTime = pos.contentTime
+      }
       const memberSlope = Math.abs(anchor.mapping.slope) || 1
       const maxReachableC = pos.contentTime + forwardMarginSec * memberSlope
       commonMaxReachable = Math.min(commonMaxReachable, maxReachableC)
@@ -352,14 +372,18 @@ export function evaluateRoomSync(
 
   const commonMaxContentTime = activePlayingCount > 0 && Number.isFinite(commonMaxReachable)
     ? commonMaxReachable : null
-  const commonForwardMarginSec = commonMaxContentTime !== null && referenceContentTime !== null
-    ? Math.max(0, commonMaxContentTime - referenceContentTime)
+  const commonForwardMarginSec = commonMaxContentTime !== null && playingReferenceContentTime !== null
+    ? Math.max(0, commonMaxContentTime - playingReferenceContentTime)
     : 0
   return {
     referenceMemberId,
     referenceContentTime,
+    playingReferenceMemberId,
+    playingReferenceContentTime,
     slowestMemberId,
     slowestContentTime,
+    fastestContentTime,
+    activePlayingCount,
     commonMaxContentTime,
     commonForwardMarginSec,
     canAdvanceAll: activePlayingCount >= 2 && commonForwardMarginSec >= PEER_MIN_ADVANCE_ALL_SECONDS,

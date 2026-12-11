@@ -4,6 +4,7 @@ import type { DanmakuFeatures, DanmakuFeaturesSnapshot, AddFavoriteDanmaku, Favo
 import type { DanmakuRate, MessageHistoryPage, MessageHistoryQuery } from '../server/danmaku/messageHistory'
 import type { DeliveryEvidence } from '../server/danmaku/deliveryTracker'
 import type { DouyuMessageInput, DouyuMessageOutcome } from '../server/douyu/types'
+import type { DanmakuColorPalette } from '../src/core/danmakuColor'
 import type { DouyuMuteInput, DouyuModerationTarget, DouyuModerationOutcome, DouyuModerationPermission } from '../server/douyu/moderation'
 import type { DouyuRoomInsights, DouyuFollowedRooms, DouyuBadgeAges, DouyuMonthlySpending, DouyuWatchTime, DouyuFansWatchTime } from '../server/douyu/insightsTypes'
 import type { AppUpdateState } from './appUpdateService'
@@ -19,11 +20,23 @@ import type { DouyinLotterySnapshot, DouyinLotteryTarget } from '../src/core/dou
 import { WORKSPACE_METHODS, type WorkspaceMethods } from './workspaceContracts'
 import type { ClientToServerMessage } from '../sync-relay/protocol'
 import type { PeerSyncTransportStatus } from './peerSyncService'
-import type { WindowState } from './contracts'
+import type { ChatPopoutWindowState, WindowState } from './contracts'
 import type { OnboardingBootstrap } from './onboardingBootstrap'
+import type { LiveSearchRequest, LiveSearchResponse } from '../server/search/types'
 export type { Cs2Schedule, Cs2Match, Cs2Team, Cs2Stream, HuyaOfficialLookupInput, HuyaOfficialMatch, StreamTitle, StreamTitleInput } from '../server/esports/types'
+export type {
+  LiveSearchItem,
+  LiveSearchPlatform,
+  LiveSearchPlatformErrorCode,
+  LiveSearchPlatformState,
+  LiveSearchRequest,
+  LiveSearchResponse,
+  LiveSearchStatus,
+} from '../server/search/types'
+export { SEARCH_PLATFORMS } from '../server/search/types'
 
 export type SecondaryPopoutWindowControlAction = 'minimize' | 'toggle-maximize' | 'exit-fullscreen' | 'close'
+export type ChatPopoutWindowControlAction = 'minimize' | 'toggle-maximize' | 'toggle-always-on-top' | 'focus' | 'close'
 
 /** This context is constructed by trusted IPC, never read from renderer arguments. */
 export interface FeatureCallContext { readonly senderId?: number }
@@ -74,6 +87,7 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, 
   /** The event 赛程 shows, as a Liquipedia path; its missing crests are fetched next. */
   setCs2ScheduleFocus: { args: { eventPath: string | null }; result: { updated: true } }
   findHuyaOfficialStream: { args: HuyaOfficialLookupInput; result: HuyaOfficialMatch | null }
+  searchLiveRooms: { args: LiveSearchRequest; result: LiveSearchResponse }
   listSavedRooms: { args: undefined; result: SavedRoom[] }
   saveRoom: { args: SaveRoomInput; result: SavedRoom }
   setSavedRoomNotify: { args: { id: string; notify: boolean }; result: SavedRoom }
@@ -98,6 +112,7 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, 
   getDanmakuUserDetails: { args: { room: string; uid: string }; result: ReturnType<DanmakuFeatures['userDetails']> }
   openDanmakuHistory: { args: { uid: string }; result: { opened: true } }
   getDouyuDelivery: { args: { accountId: string; id: string }; result: DeliveryEvidence | null }
+  getDouyuDanmakuColors: { args: { accountId: string; room: string; refresh?: boolean }; result: DanmakuColorPalette }
   sendComposedDouyuMessage: { args: DouyuMessageInput & { mode?: 'message' | 'repeat' }; result: DouyuMessageOutcome }
   previewDouyuMute: { args: DouyuModerationTarget; result: DouyuModerationPermission }
   muteDouyuUser: { args: DouyuMuteInput; result: DouyuModerationOutcome }
@@ -138,6 +153,8 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, 
   peerSyncStatus: { args: undefined; result: PeerSyncTransportStatus }
   getSecondaryPopoutWindowState: { args: undefined; result: WindowState | null }
   controlSecondaryPopoutWindow: { args: { action: SecondaryPopoutWindowControlAction }; result: WindowState }
+  getChatPopoutWindowState: { args: undefined; result: ChatPopoutWindowState | null }
+  controlChatPopoutWindow: { args: { action: ChatPopoutWindowControlAction }; result: ChatPopoutWindowState }
   getOnboardingBootstrap: { args: undefined; result: OnboardingBootstrap }
 }
 
@@ -145,11 +162,11 @@ export type FeatureMethod = keyof FeatureMethods
 /** One whitelist shared by preload and the feature dispatcher. */
 export const FEATURE_METHODS = [
   ...BACKEND_METHODS,
-  'getCs2Schedule', 'openLiquipediaVerification', 'refreshCs2ScheduleAfterVerification', 'getStreamTitles', 'setCs2ScheduleFocus', 'findHuyaOfficialStream',
+  'getCs2Schedule', 'openLiquipediaVerification', 'refreshCs2ScheduleAfterVerification', 'getStreamTitles', 'setCs2ScheduleFocus', 'findHuyaOfficialStream', 'searchLiveRooms',
   'listSavedRooms', 'saveRoom', 'setSavedRoomNotify', 'setSavedRoomSystemNotice', 'setSavedRoomsPanelOpen', 'removeSavedRoom', 'reorderSavedRooms', 'refreshSavedRooms',
   'activateDouyuRoom', 'getDanmakuFeatures', 'setDanmakuPreferences', 'setMessageAffixes',
   'queryDanmakuHistory', 'queryDanmakuFavorites', 'addDanmakuFavorite', 'updateDanmakuFavorite', 'removeDanmakuFavorite',
-  'getDanmakuRate', 'getDanmakuUserDetails', 'openDanmakuHistory', 'getDouyuDelivery', 'sendComposedDouyuMessage',
+  'getDanmakuRate', 'getDanmakuUserDetails', 'openDanmakuHistory', 'getDouyuDelivery', 'getDouyuDanmakuColors', 'sendComposedDouyuMessage',
   'previewDouyuMute', 'muteDouyuUser', 'getDouyuRoomInsights', 'refreshDouyuRoomInsights', 'getDouyuFollowedRooms',
   'getDouyuBadgeAges', 'getDouyuMonthlySpending', 'getDouyuWatchTime', 'reportDouyuPlayback', 'setDouyuLiveNotifications', 'getDouyuLiveNotifications',
   'reportDouyuWatchPlayback', 'getDouyuWatchState',
@@ -164,5 +181,6 @@ export const FEATURE_METHODS = [
   ...WORKSPACE_METHODS,
   'peerSyncConnect', 'peerSyncSend', 'peerSyncDisconnect', 'peerSyncStatus',
   'getSecondaryPopoutWindowState', 'controlSecondaryPopoutWindow',
+  'getChatPopoutWindowState', 'controlChatPopoutWindow',
   'getOnboardingBootstrap',
 ] as const satisfies readonly FeatureMethod[]

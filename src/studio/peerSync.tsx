@@ -1,5 +1,5 @@
 /**
- * Dock control and native Popover panel for Peer Synchronization ("好友对时").
+ * Dock control and native Popover panel for Peer Synchronization ("好友同步").
  *
  * Follows Studio visual rules: compact smoked-glass pill next to AutoAlign,
  * plain Chinese status copy, no algorithm jargon, no custom relay address UI in MVP,
@@ -9,9 +9,10 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Session } from '../app/session'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { normalizeRoomCode, ROOM_CODE_LENGTH } from '../../sync-relay/protocol'
 import { loadSavedNickname, PeerSyncController, type PeerSyncControllerSnapshot } from '../sync/peerSyncController'
 import type { MemberSyncEvaluation } from '../sync/peerSyncModel'
-import { Icon, Popover, Switch, usePopover } from './kit'
+import { Icon, Popover, usePopover } from './kit'
 
 function createInitialPeerSyncSnapshot(session: Session): PeerSyncControllerSnapshot {
   const media = session.snapshot.media
@@ -32,8 +33,12 @@ function createInitialPeerSyncSnapshot(session: Session): PeerSyncControllerSnap
     summary: {
       referenceMemberId: null,
       referenceContentTime: null,
+      playingReferenceMemberId: null,
+      playingReferenceContentTime: null,
       slowestMemberId: null,
       slowestContentTime: null,
+      fastestContentTime: null,
+      activePlayingCount: 0,
       commonMaxContentTime: null,
       commonForwardMarginSec: 0,
       canAdvanceAll: false,
@@ -43,9 +48,6 @@ function createInitialPeerSyncSnapshot(session: Session): PeerSyncControllerSnap
     localHasSource: session.peerReferenceRole() !== null,
     dualStreamNotAlignedHint: dualLoaded && !session.isPairAligned(),
     recentRemoteMarkAt: null,
-    autoFollowEnabled: false,
-    autoFollowPausedByUser: false,
-    activeFollowRate: 1,
   }
 }
 
@@ -116,7 +118,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
         : 'active'
 
   const pillLabel = !state.inRoom
-    ? '好友对时'
+    ? '好友同步'
     : sessionSnap.peerWait
       ? `等待 ${Math.ceil(sessionSnap.peerWait.remainingSeconds)}s`
       : selfEval?.status === 'aligned'
@@ -145,10 +147,15 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
     }
   }
 
+  const normalizedCode = normalizeRoomCode(codeDraft)
+  const compactCode = codeDraft.replace(/[\s-]+/g, '')
+  const invalidCodeDraft = compactCode.length > 0 && !normalizedCode
+    && (compactCode.length >= ROOM_CODE_LENGTH || !/^[0-9A-Za-z]+$/.test(compactCode))
+
   const handleJoin = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault()
-    if (!controller) return
-    await controller.joinRoom(codeDraft, nickDraft)
+    if (!controller || !normalizedCode) return
+    await controller.joinRoom(normalizedCode, nickDraft)
   }
 
   return (
@@ -158,17 +165,17 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
         className="peer-sync-trigger"
         data-state={pillState}
         {...pop.trigger}
-        title="好友同步对时"
+        title="好友同步"
       >
         <Icon name="users" />
         <span className="peer-sync-label">{pillLabel}</span>
       </button>
 
-      <Popover {...pop.popover} className="peer-sync-pop" label="好友同步对时">
+      <Popover {...pop.popover} className="peer-sync-pop" label="好友同步">
         {!state.inRoom ? (
           <div className="peer-sync-lobby">
             <div className="peer-sync-head">
-              <strong>好友同步对时</strong>
+              <strong>好友同步</strong>
               <span className="muted">免登录 · 房间码加入</span>
             </div>
 
@@ -188,7 +195,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
               disabled={!controller || state.connectionState === 'connecting'}
               onClick={() => void handleCreate()}
             >
-              {state.connectionState === 'connecting' ? '正在连接…' : '创建对时房间'}
+              {state.connectionState === 'connecting' ? '正在连接…' : '创建同步房间'}
             </button>
 
             <div className="menu-rule" />
@@ -196,19 +203,22 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
             <form className="peer-sync-join" onSubmit={event => void handleJoin(event)}>
               <input
                 value={codeDraft}
-                maxLength={8}
-                placeholder="输入 6 位房间码"
+                inputMode="numeric"
+                maxLength={16}
+                placeholder="输入 6 位数字房间码"
                 aria-label="房间码"
                 onChange={event => setCodeDraft(event.target.value.toUpperCase())}
               />
               <button
                 type="submit"
                 className="btn-quiet"
-                disabled={!controller || state.connectionState === 'connecting' || codeDraft.trim().length < 6}
+                disabled={!controller || state.connectionState === 'connecting' || !normalizedCode}
               >
                 加入
               </button>
             </form>
+
+            {invalidCodeDraft && <p className="form-error">请输入 6 位数字房间码</p>}
 
             {state.error && <p className="form-error">{state.error}</p>}
             {state.statusText && !state.error && <p className="menu-meta">{state.statusText}</p>}
@@ -232,10 +242,10 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
             </div>
 
             {state.dualStreamNotAlignedHint && (
-              <p className="note-warn">建议先用中间「自动对齐」对齐本机画面与解说，再与好友对时</p>
+              <p className="note-warn">建议先用中间「自动对齐」对齐本机画面与解说，再与好友同步</p>
             )}
             {!state.localHasSource && (
-              <p className="menu-meta">请先载入一路或两路直播画面开始对时</p>
+              <p className="menu-meta">请先载入一路或两路直播画面开始同步</p>
             )}
 
             <ul className="peer-sync-members" aria-label="房间成员">
@@ -287,16 +297,6 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
               >
                 立即对齐
               </button>
-              {state.isHost && (
-                <button
-                  type="button"
-                  className="btn-quiet"
-                  disabled={state.summary.slowestMemberId === null}
-                  onClick={() => void controller?.alignAllToSlowest()}
-                >
-                  对齐最慢成员
-                </button>
-              )}
               {state.isHost && state.summary.canAdvanceAll && (
                 <button
                   type="button"
@@ -310,38 +310,7 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
 
             <div className="menu-rule" />
 
-            <Switch
-              label="自动跟随"
-              detail={
-                !state.autoFollowEnabled
-                  ? '偏差 0.5–3 秒时温和微调速率跟上基准'
-                  : state.autoFollowPausedByUser
-                    ? '已手动调整播放，跟随已暂停'
-                    : state.activeFollowRate !== 1
-                      ? `当前微调速率 ${state.activeFollowRate.toFixed(2)}x`
-                      : '已开启，正在跟随房间基准'
-              }
-              checked={state.autoFollowEnabled && !state.autoFollowPausedByUser}
-              onChange={checked => {
-                if (checked && state.autoFollowEnabled && state.autoFollowPausedByUser) {
-                  controller?.resumeAutoFollow()
-                } else {
-                  controller?.setAutoFollowEnabled(checked)
-                }
-              }}
-            />
-
-            <div className="menu-rule" />
-
             <div className="peer-sync-tools">
-              <button
-                type="button"
-                className="btn-quiet small"
-                disabled={!state.localHasSource || state.matching}
-                onClick={() => void controller?.recheckFingerprint()}
-              >
-                {state.matching ? '匹配画面中…' : '画面复核'}
-              </button>
               <button
                 type="button"
                 className="btn-quiet small"
@@ -370,7 +339,11 @@ export function PeerSyncControl({ controller: injected }: { controller?: PeerSyn
             </div>
 
             {state.error && <p className="form-error">{state.error}</p>}
-            {state.statusText && !state.error && <p className="menu-meta" role="status">{state.statusText}</p>}
+            {!state.error && (state.statusText
+              ? <p className="menu-meta" role="status">{state.statusText}</p>
+              : !state.calibrated && state.matching && state.localHasSource
+                ? <p className="menu-meta" role="status">正在自动识别共同画面…</p>
+                : null)}
           </div>
         )}
       </Popover>

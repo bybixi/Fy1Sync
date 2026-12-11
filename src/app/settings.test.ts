@@ -38,7 +38,7 @@ describe('mergeSettings', () => {
       nudgeBack: ['Comma', 'BracketLeft'], nudgeForward: ['Period', 'BracketRight'],
       autoAlign: ['KeyA'], reloadMain: ['KeyR'],
       toggleOfficialMute: ['Digit1'], toggleCommentaryMute: ['Digit2'], switchAudioSource: ['KeyS'],
-      toggleDanmaku: ['KeyD'], toggleSidebar: ['KeyC'], quickDanmaku: ['KeyT'], toggleFullscreen: ['KeyF'],
+      toggleDanmaku: ['KeyD'], toggleSidebar: ['KeyC'], quickDanmaku: ['KeyT'], openSearch: [], toggleFullscreen: ['KeyF'],
     })
   })
 
@@ -55,6 +55,7 @@ describe('mergeSettings', () => {
       toggleCommentaryMute: ['Digit2'],
       switchAudioSource: [],
       quickDanmaku: ['KeyT'],
+      openSearch: [],
     })
     const legacyUsingR = { ...legacy, toggleDanmaku: ['KeyR'] }
     expect(mergeSettings({ shortcuts: legacyUsingR }).shortcuts.reloadMain).toEqual([])
@@ -245,6 +246,18 @@ describe('mergeSettings', () => {
     expect(loadSettings(storage).liveAutoDriftCatchup).toBe(false)
   })
 
+  it('hides manual adjustment controls by default, persists explicit toggles, and repairs malformed values', () => {
+    expect(DEFAULT_SETTINGS.showManualAdjustControls).toBe(false)
+    expect(mergeSettings({}).showManualAdjustControls).toBe(false)
+    expect(mergeSettings({ showManualAdjustControls: true }).showManualAdjustControls).toBe(true)
+    for (const bad of [null, 'true', 1, {}, []]) {
+      expect(mergeSettings({ showManualAdjustControls: bad } as unknown).showManualAdjustControls).toBe(false)
+    }
+    const storage = fakeStorage()
+    saveSettings({ ...DEFAULT_SETTINGS, showManualAdjustControls: true }, storage)
+    expect(loadSettings(storage).showManualAdjustControls).toBe(true)
+  })
+
   it('migrates legacy YouTube quality settings into global autoHighestQuality cleanly', () => {
     expect(DEFAULT_SETTINGS.autoHighestQuality).toBe(true)
     expect(DEFAULT_SETTINGS.preferAdaptive).toBe(true)
@@ -260,6 +273,18 @@ describe('mergeSettings', () => {
     expect(mergeSettings({ autoHighestQuality: false, youtubeDefaultQuality: 'highest', preferAdaptive: true })).toMatchObject({
       autoHighestQuality: false, preferAdaptive: false, youtubeDefaultQuality: '1080p',
     })
+  })
+
+  it('drops removed douyuWrites from legacy stored settings without re-persisting it', () => {
+    expect(DEFAULT_SETTINGS).not.toHaveProperty('douyuWrites')
+    expect(mergeSettings({ douyuWrites: false })).not.toHaveProperty('douyuWrites')
+    expect(mergeSettings({ douyuWrites: true })).not.toHaveProperty('douyuWrites')
+    const storage = fakeStorage(JSON.stringify({ douyuWrites: false, sidebarVisible: false }))
+    const settings = loadSettings(storage)
+    expect(settings).not.toHaveProperty('douyuWrites')
+    expect(settings.sidebarVisible).toBe(false)
+    saveSettings(settings, storage)
+    expect(JSON.parse(storage.value!)).not.toHaveProperty('douyuWrites')
   })
 
   it('drops removed visual preferences while preserving existing danmaku settings', () => {

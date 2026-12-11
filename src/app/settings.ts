@@ -68,6 +68,8 @@ export interface AppSettings {
   autoSwitchBackToOfficial: boolean
   /** Imperceptibly catch up small live-stream drift via micro playbackRate nudging. */
   liveAutoDriftCatchup: boolean
+  /** Show the manual alignment nudge/readout capsule in the player dock. Hidden by default; shortcuts stay active. */
+  showManualAdjustControls: boolean
   recognitionMode: RecognitionMode
   /** A favourite going live also raises a system notification, besides the card in the window. */
   savedRoomSystemNotice: boolean
@@ -87,11 +89,6 @@ export interface AppSettings {
   /** YouTube live stream playback mode: auto (prefer official web player), browser, or native buffer. */
   youtubePlaybackMode: YouTubePlaybackMode
   cameraUpscale: CameraUpscaleTier
-  /**
-   * Experimental: anything that writes to Douyu as the viewer (sending, +1, mute, gifts, room
-   * and batch tasks, badge renewal). Off by default; read-only Douyu features never depend on it.
-   */
-  douyuWrites: boolean
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -121,6 +118,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoSwitchCommentary: false,
   autoSwitchBackToOfficial: true,
   liveAutoDriftCatchup: true,
+  showManualAdjustControls: false,
   recognitionMode: 'frame-hash',
   savedRoomSystemNotice: true,
   frameHashRegions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } },
@@ -135,7 +133,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   youtubeDefaultQuality: 'highest',
   youtubePlaybackMode: 'auto',
   cameraUpscale: 'performance',
-  douyuWrites: false,
 }
 
 function clamp(value: unknown, min: number, max: number, fallback: number): number {
@@ -241,6 +238,7 @@ export function mergeSettings(raw: unknown): AppSettings {
     autoSwitchCommentary: boolean(stored.autoSwitchCommentary, defaults.autoSwitchCommentary),
     autoSwitchBackToOfficial: boolean(stored.autoSwitchBackToOfficial, defaults.autoSwitchBackToOfficial),
     liveAutoDriftCatchup: boolean(stored.liveAutoDriftCatchup, defaults.liveAutoDriftCatchup),
+    showManualAdjustControls: boolean(stored.showManualAdjustControls, defaults.showManualAdjustControls),
     savedRoomSystemNotice: boolean(stored.savedRoomSystemNotice, defaults.savedRoomSystemNotice),
     recognitionMode: 'frame-hash',
     frameHashRegions: {
@@ -264,7 +262,6 @@ export function mergeSettings(raw: unknown): AppSettings {
       ? stored.youtubePlaybackMode : defaults.youtubePlaybackMode,
     cameraUpscale: stored.cameraUpscale === 'off' || stored.cameraUpscale === 'performance' || stored.cameraUpscale === 'quality'
       ? stored.cameraUpscale : defaults.cameraUpscale,
-    douyuWrites: boolean(stored.douyuWrites, defaults.douyuWrites),
   }
 }
 

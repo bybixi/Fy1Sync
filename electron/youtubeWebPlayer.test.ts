@@ -817,6 +817,7 @@ describe('installYouTubeWebPlayerIpc', () => {
       stop: vi.fn().mockResolvedValue(undefined),
       setMuted: vi.fn(),
       captureFrame: vi.fn().mockResolvedValue({ dataUrl: 'data:image/png;base64,AA', width: 1280, height: 720 }),
+      setAdBlockEnabled: vi.fn(),
     }
     const release = installYouTubeWebPlayerIpc(ipc, () => playerContents, controller, id => id === 7)
 

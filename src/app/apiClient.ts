@@ -156,6 +156,9 @@ export class ApiClient {
       ...(maxWidth !== undefined ? { maxWidth } : {}),
     })
   }
+  setYouTubeWebAdBlock(enabled: boolean) {
+    return this.request('setYouTubeWebAdBlock', { enabled })
+  }
   reconnectDanmaku(room: string) { return this.request('reconnectDanmaku', { room }) }
   async login(platform: LoginPlatform) {
     const result = await this.request('login', { platform })

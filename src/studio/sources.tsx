@@ -534,6 +534,9 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     try {
       const youtubeMode = session.settings.youtubePlaybackMode ?? 'auto'
       if (parsed.platform === 'youtube' && (youtubeMode === 'auto' || youtubeMode === 'browser')) {
+        if (session.settings.youtubeWebAdBlock === false) {
+          await apiClient.setYouTubeWebAdBlock(false).catch(() => {})
+        }
         const prepared = await apiClient.prepareYouTubeWebPlayer(role, parsed.url).catch((caught) => ({
           ok: false as const,
           code: 'ipc-error',

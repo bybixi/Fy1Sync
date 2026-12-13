@@ -31,6 +31,10 @@ export interface YouTubeWebPlayerMethods {
     args: { role: SourceRole; maxWidth?: number }
     result: { dataUrl: string; width: number; height: number }
   }
+  setYouTubeWebAdBlock: {
+    args: { enabled: boolean }
+    result: { ok: true }
+  }
 }
 
 export const YOUTUBE_WEB_PLAYER_METHODS = [
@@ -38,6 +42,7 @@ export const YOUTUBE_WEB_PLAYER_METHODS = [
   'stopYouTubeWebPlayer',
   'setYouTubeWebMuted',
   'captureYouTubeWebFrame',
+  'setYouTubeWebAdBlock',
 ] as const satisfies readonly (keyof YouTubeWebPlayerMethods)[]
 
 export interface YouTubeWebQualityItem {
@@ -126,4 +131,5 @@ export type YouTubeHostToGuestMessage =
   | { type: 'set-quality'; qualityId: string }
   | { type: 'set-frame-sampling'; enabled: boolean; maxWidth: number; intervalMs: number }
   | { type: 'capture-frame'; requestId: number; maxWidth: number }
+  | { type: 'set-adblock'; enabled: boolean }
   | { type: 'request-state' }

@@ -2186,6 +2186,9 @@ export class Session {
       this.frameSampler = null
     }
     this.persistSettingsPatch(patch)
+    if (patch.youtubeWebAdBlock !== undefined && hasDesktopBridge()) {
+      void apiClient.setYouTubeWebAdBlock(this.settingsValue.youtubeWebAdBlock)
+    }
     this.syncDanmakuTimelineCapacity()
     this.refreshFrameCapture()
     this.notify()
@@ -2580,6 +2583,9 @@ export class Session {
     let handedOff = false
     try {
       if (mode === 'browser') {
+        if (!this.settingsValue.youtubeWebAdBlock && hasDesktopBridge()) {
+          await apiClient.setYouTubeWebAdBlock(false).catch(() => {})
+        }
         const prepared = await apiClient.prepareYouTubeWebPlayer(role, descriptor.input)
         if (this.disposed || generation !== this.sourceGeneration[role]) return false
         if (!prepared.ok) {

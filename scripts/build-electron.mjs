@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path'
 import { buildBrowserCredentials } from './build-browser-credentials.mjs'
 
 const root = new URL('../', import.meta.url)
-const noExternal = ['parse5', 'entities', 'undici']
+const noExternal = ['parse5', 'entities', 'undici', '@ghostery/adblocker']
 
 /** A physical, self-contained Node preload, also used inside WebSocket workers. */
 export async function buildNetworkRuntime(write = true, outDir = 'dist/electron') {
@@ -100,6 +100,7 @@ export async function buildElectron(write = true) {
   })
   if (write) {
     await cp(new URL('packaging/icon.png', root), new URL('dist/electron/icon.png', root))
+    await cp(new URL('electron/assets/youtube-adblock.bin', root), new URL('dist/electron/youtube-adblock.bin', root))
     await mkdir(new URL('dist', root), { recursive: true })
     const { name, version } = JSON.parse(await readFile(new URL('package.json', root), 'utf8'))
     await writeFile(new URL('dist/package.json', root), JSON.stringify({ name, version, main: 'electron/main.cjs' }, null, 2) + '\n')

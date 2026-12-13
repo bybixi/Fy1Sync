@@ -5,7 +5,9 @@ import { parseYouTubeUrl } from '../server/platforms/youtube'
 import type { SourceRole } from '../src/core/types'
 import { trustedSender } from './ipc'
 import type { LoginStatus, YoutubeCookieSession } from './cookies'
+import type { YouTubeAdBlocker } from './youtubeAdBlocker'
 import {
+  YOUTUBE_WEB_PLAYER_GUEST_CHANNEL,
   YOUTUBE_WEB_PLAYER_IPC_CHANNEL,
   YOUTUBE_WEB_PLAYER_PARTITION,
   type PrepareYouTubeWebPlayerResult,
@@ -331,6 +333,7 @@ export interface YouTubeWebPlayerControllerOptions {
   loginStatus: () => Promise<LoginStatus>
   injectYoutubeCookies: (target: YoutubeCookieSession) => Promise<void>
   youtubeCertificate?: () => Promise<X509Certificate | undefined>
+  adBlocker?: Pick<YouTubeAdBlocker, 'ensureLoaded' | 'shouldBlock' | 'setEnabled' | 'isEnabled'>
   stopBuffer?: (role: SourceRole) => Promise<void>
   createSession?: (partition: string) => Session
   allowDevTools?: boolean
@@ -341,6 +344,7 @@ export class YouTubeWebPlayerController {
   private sessionInitialized = false
   private certVerifyInstalled = false
   private customCaCert: X509Certificate | null = null
+  private adBlockEnabled = true
   private proxyAuth: YouTubeProxyAuth | undefined
   private readonly approved = new Map<SourceRole, ApprovedSlot>()
   private readonly pendingAttachRoles: SourceRole[] = []
@@ -349,7 +353,32 @@ export class YouTubeWebPlayerController {
   private disposed = false
   private readonly onDownload = (event: { preventDefault(): void }) => event.preventDefault()
 
-  constructor(private readonly options: YouTubeWebPlayerControllerOptions) {}
+  constructor(private readonly options: YouTubeWebPlayerControllerOptions) {
+    this.adBlockEnabled = this.options.adBlocker?.isEnabled() ?? true
+  }
+
+  getSession(): Session | null {
+    return this.ytSession
+  }
+
+  setAdBlockEnabled(enabled: boolean): void {
+    const next = Boolean(enabled)
+    this.adBlockEnabled = next
+    this.options.adBlocker?.setEnabled(next)
+    for (const guest of this.guests.values()) {
+      if (!guest.isDestroyed()) {
+        try {
+          guest.send(YOUTUBE_WEB_PLAYER_GUEST_CHANNEL, { type: 'set-adblock', enabled: next })
+        } catch {
+          // Ignore closing guests.
+        }
+      }
+    }
+  }
+
+  isAdBlockEnabled(): boolean {
+    return this.adBlockEnabled
+  }
 
   private installCertificateVerifier(target: Session): void {
     if (this.certVerifyInstalled || typeof target.setCertificateVerifyProc !== 'function') return
@@ -385,8 +414,10 @@ export class YouTubeWebPlayerController {
       created.setPermissionCheckHandler(() => false)
       created.setDevicePermissionHandler?.(() => false)
       created.on('will-download', this.onDownload)
+      void this.options.adBlocker?.ensureLoaded().catch(() => {})
       created.webRequest.onBeforeRequest((details, callback) => {
-        callback({ cancel: this.disposed || isBlockedYouTubeSubresource(details.url) })
+        const blockedByAdBlocker = this.adBlockEnabled && Boolean(this.options.adBlocker?.shouldBlock(details))
+        callback({ cancel: this.disposed || isBlockedYouTubeSubresource(details.url) || blockedByAdBlocker })
       })
     }
     return created
@@ -444,6 +475,7 @@ export class YouTubeWebPlayerController {
     if (!target) throw new Error('请输入有效的 YouTube 直播或频道链接')
 
     const ytSession = this.ensureSession()
+    await this.options.adBlocker?.ensureLoaded().catch(() => {})
     if (this.options.youtubeCertificate) {
       let cert: X509Certificate | undefined
       try {
@@ -544,6 +576,15 @@ export class YouTubeWebPlayerController {
     webPreferences.spellcheck = false
     webPreferences.backgroundThrottling = false
     webPreferences.devTools = Boolean(this.options.allowDevTools)
+    const prevArgs = Array.isArray(webPreferences.additionalArguments)
+      ? webPreferences.additionalArguments.filter(
+          (arg): arg is string => typeof arg === 'string' && !arg.startsWith('--fy1-yt-adblock='),
+        )
+      : []
+    webPreferences.additionalArguments = [
+      ...prevArgs,
+      `--fy1-yt-adblock=${this.adBlockEnabled ? '1' : '0'}`,
+    ]
   }
 
   attachGuestWebContents(guest: WebContents): void {
@@ -669,7 +710,7 @@ export class YouTubeWebPlayerController {
 export function installYouTubeWebPlayerIpc(
   ipc: Pick<IpcMain, 'handle' | 'removeHandler'>,
   getPlayerContents: () => WebContents | null,
-  controller: Pick<YouTubeWebPlayerController, 'prepare' | 'stop' | 'setMuted' | 'captureFrame'>,
+  controller: Pick<YouTubeWebPlayerController, 'prepare' | 'stop' | 'setMuted' | 'captureFrame' | 'setAdBlockEnabled'>,
   isAuthorizedPlayer?: (senderId: number) => boolean,
 ): () => void {
   let disposed = false
@@ -687,9 +728,15 @@ export function installYouTubeWebPlayerIpc(
   ipc.handle(YOUTUBE_WEB_PLAYER_IPC_CHANNEL, async (event, method: unknown, args: unknown) => {
     if (!verifyCaller(event)) return denied()
     const payload = args && typeof args === 'object' && !Array.isArray(args) ? args as Record<string, unknown> : null
-    if (!payload || !isSourceRole(payload.role)) return invalid()
+    if (!payload) return invalid()
 
     try {
+      if (method === 'setYouTubeWebAdBlock') {
+        if (typeof payload.enabled !== 'boolean') return invalid()
+        controller.setAdBlockEnabled(payload.enabled)
+        return { ok: true as const, value: { ok: true as const } }
+      }
+      if (!isSourceRole(payload.role)) return invalid()
       if (method === 'prepareYouTubeWebPlayer') {
         if (typeof payload.input !== 'string' || !payload.input.trim() || payload.input.length > 2048) return invalid()
         const value = await controller.prepare(payload.role, payload.input)

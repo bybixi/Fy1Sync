@@ -103,6 +103,8 @@ export interface AppSettings {
   youtubeDefaultQuality: YouTubeDefaultQuality
   /** YouTube live stream playback mode: auto (prefer official web player), browser, or native buffer. */
   youtubePlaybackMode: YouTubePlaybackMode
+  /** Built-in three-layer ad-blocking inside the isolated YouTube web player session. */
+  youtubeWebAdBlock: boolean
   cameraUpscale: CameraUpscaleTier
 }
 
@@ -150,6 +152,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   preferAdaptive: true,
   youtubeDefaultQuality: 'highest',
   youtubePlaybackMode: 'auto',
+  youtubeWebAdBlock: true,
   cameraUpscale: 'off',
 }
 
@@ -281,6 +284,7 @@ export function mergeSettings(raw: unknown): AppSettings {
       || stored.youtubePlaybackMode === 'browser'
       || stored.youtubePlaybackMode === 'native'
       ? stored.youtubePlaybackMode : defaults.youtubePlaybackMode,
+    youtubeWebAdBlock: boolean(stored.youtubeWebAdBlock, defaults.youtubeWebAdBlock),
     cameraUpscale: stored.cameraUpscale === 'off' || stored.cameraUpscale === 'performance' || stored.cameraUpscale === 'quality'
       ? stored.cameraUpscale : defaults.cameraUpscale,
   }

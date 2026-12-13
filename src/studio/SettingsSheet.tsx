@@ -1466,6 +1466,12 @@ function Network(): React.ReactNode {
         />
         <p className="muted">优先使用 YouTube 官方网页播放器（公开直播免登录，支持高码率与 4K/2K 60fps）；需要局域网投屏、增强画中画或独立副屏镜像时可切换为原生缓冲。</p>
       </div>
+      <Switch
+        label="YouTube 网页播放器内置去广告"
+        detail="屏蔽官网贴片与分屏插播广告（默认开启）；如已通过代理 MITM 规则去广告，或遇到 YouTube 广告风控提示，可关闭此项"
+        checked={settings.youtubeWebAdBlock}
+        onChange={youtubeWebAdBlock => session.updateSettings({ youtubeWebAdBlock })}
+      />
       {saved && (
         <div className="field-stack">
           <Switch

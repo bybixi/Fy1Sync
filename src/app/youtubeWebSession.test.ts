@@ -150,7 +150,7 @@ function makeStubEngine() {
       : null),
     playbackSample: vi.fn(() => ({ currentTime: 100, rate: 1, busy: false, ready: true })),
     playbackRevisions: vi.fn(() => ({
-      observationRevision: 0, generation: 1, discontinuities: 0, continuityRevision: 0,
+      observationRevision: 0, generation: 1, mediaResetRevision: 0, discontinuities: 0, continuityRevision: 0,
       seekRevision: 0, nativeSeekRevision: 0, readinessDropRevision: 0,
     })),
     livePosition: vi.fn(() => null),
@@ -182,6 +182,7 @@ function makeStubEngine() {
     }),
     subscribe: vi.fn((fn: () => void) => { listeners.add(fn); return () => listeners.delete(fn) }),
     onLiveSeal: vi.fn(() => () => {}),
+    onMediaReset: vi.fn(() => () => {}),
     onRecovered: vi.fn(() => () => {}),
     onReadinessDrop: vi.fn(() => () => {}),
     onPresentable: vi.fn(() => () => {}),

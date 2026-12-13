@@ -219,6 +219,12 @@ export function classifyYouTubePlayabilityError(
   const detailText = reason || subreason || domText
   const combined = `${reason} ${subreason} ${domText}`
 
+  if (/ad\s*blockers?\s*(?:are\s*not\s*allowed|violate)|allow\s+youtube\s+ads|广告拦截|停用广告拦截/i.test(combined)) {
+    return {
+      code: 'playback-error',
+      message: '检测到 YouTube 广告拦截风控提示，可在「设置 → 通用 → 网络」关闭「YouTube 网页播放器内置去广告」或切换为原生缓冲模式',
+    }
+  }
   if (
     status === 'LOGIN_REQUIRED'
     || videoErrCode === 'auth'
@@ -243,6 +249,108 @@ export function classifyYouTubePlayabilityError(
   }
   return null
 }
+
+export function buildAdPruneShim(initialEnabled: boolean): string {
+  return `
+(() => {
+  window.__fy1YtAdBlockEnabled = ${initialEnabled ? 'true' : 'false'};
+  if (window.__fy1YtPrunerInstalled) return true;
+  window.__fy1YtPrunerInstalled = true;
+  const AD_KEYS = ['adPlacements', 'playerAds', 'adSlots', 'adBreakHeartbeatParams'];
+  function stripAds(obj, depth) {
+    if (!window.__fy1YtAdBlockEnabled || !obj || typeof obj !== 'object' || depth > 4) return obj;
+    for (let i = 0; i < AD_KEYS.length; i += 1) {
+      const key = AD_KEYS[i];
+      if (key in obj) {
+        try { delete obj[key]; } catch { obj[key] = undefined; }
+      }
+    }
+    try {
+      const aux = obj.auxiliaryUi;
+      if (aux && aux.messageRenderers && 'bkaEnforcementMessageViewModel' in aux.messageRenderers) {
+        delete aux.messageRenderers.bkaEnforcementMessageViewModel;
+      }
+      if (obj.playerResponse && typeof obj.playerResponse === 'object') {
+        stripAds(obj.playerResponse, depth + 1);
+      }
+    } catch {}
+    return obj;
+  }
+  try {
+    let currentResp = stripAds(window.ytInitialPlayerResponse, 0);
+    Object.defineProperty(window, 'ytInitialPlayerResponse', {
+      configurable: true,
+      enumerable: true,
+      get() { return currentResp; },
+      set(val) { currentResp = stripAds(val, 0); },
+    });
+  } catch {}
+  try {
+    const origParse = JSON.parse;
+    JSON.parse = function(text, reviver) {
+      const parsed = origParse.call(this, text, reviver);
+      if (
+        window.__fy1YtAdBlockEnabled
+        && typeof text === 'string'
+        && text.length > 64
+        && (text.includes('adPlacements')
+          || text.includes('playerAds')
+          || text.includes('adSlots')
+          || text.includes('adBreakHeartbeatParams')
+          || text.includes('bkaEnforcementMessageViewModel'))
+      ) {
+        return stripAds(parsed, 0);
+      }
+      return parsed;
+    };
+  } catch {}
+  try {
+    const origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+      window.fetch = function(input, init) {
+        const url = typeof input === 'string' ? input : (input && input.url) || '';
+        const promise = origFetch.apply(this, arguments);
+        if (
+          !window.__fy1YtAdBlockEnabled
+          || (!url.includes('/youtubei/v1/player') && !url.includes('/youtubei/v1/next'))
+        ) {
+          return promise;
+        }
+        return promise.then(res => {
+          if (!res || typeof res.json !== 'function') return res;
+          const origJson = res.json;
+          const origText = res.text;
+          res.json = function() {
+            return origJson.call(this).then(data => stripAds(data, 0));
+          };
+          if (typeof origText === 'function') {
+            res.text = function() {
+              return origText.call(this).then(txt => {
+                if (
+                  typeof txt === 'string'
+                  && (txt.includes('adPlacements')
+                    || txt.includes('playerAds')
+                    || txt.includes('adSlots')
+                    || txt.includes('adBreakHeartbeatParams')
+                    || txt.includes('bkaEnforcementMessageViewModel'))
+                ) {
+                  try { return JSON.stringify(stripAds(JSON.parse(txt), 0)); } catch {}
+                }
+                return txt;
+              });
+            };
+          }
+          return res;
+        });
+      };
+    }
+  } catch {}
+  return true;
+})();
+`
+}
+
+export const YOUTUBE_AD_PRUNE_SHIM = buildAdPruneShim(true)
 
 const MAIN_WORLD_SHIM = `
 (() => {
@@ -342,10 +450,26 @@ const MAIN_WORLD_SHIM = `
     return false;
   }
   function dismissInterruptions() {
-    try {
-      const skip = document.querySelector('.ytp-skip-ad-button, .ytp-ad-skip-button, .ytp-ad-skip-button-modern');
-      if (skip && typeof skip.click === 'function') skip.click();
-    } catch {}
+    if (window.__fy1YtAdBlockEnabled !== false) {
+      try {
+        const skipSelectors = [
+          '.ytp-skip-ad-button',
+          '.ytp-ad-skip-button',
+          '.ytp-ad-skip-button-modern',
+          '.ytp-skip-ad-button__text',
+          '[id^="skip-button"] button',
+          '.ytp-ad-overlay-close-button',
+        ];
+        for (const sel of skipSelectors) {
+          const btns = document.querySelectorAll(sel);
+          for (const btn of btns) {
+            if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' && typeof btn.click === 'function') {
+              btn.click();
+            }
+          }
+        }
+      } catch {}
+    }
     try {
       const confirm = document.querySelector('yt-confirm-dialog-renderer #confirm-button button');
       if (confirm && typeof confirm.click === 'function') confirm.click();
@@ -378,7 +502,9 @@ const MAIN_WORLD_SHIM = `
       let adPlaying = false;
       try {
         adPlaying = player.classList.contains('ad-showing')
-          || (typeof player.getAdState === 'function' && player.getAdState() === 1);
+          || player.classList.contains('ad-interrupting')
+          || (typeof player.getAdState === 'function' && player.getAdState() === 1)
+          || Boolean(document.querySelector('.ytp-ad-player-overlay-layout, .ytp-ad-skip-button-modern, .ytp-skip-ad-button'));
       } catch {}
       const isLive = detectIsLive(player, videoData);
       const progressState = readProgressState(player);
@@ -521,8 +647,23 @@ function sendToHost(message: YouTubeGuestToHostMessage): void {
   }
 }
 
+let adBlockEnabled = !(typeof process !== 'undefined' && Array.isArray(process.argv) && process.argv.includes('--fy1-yt-adblock=0'))
+let adPrunerInstalled = false
 let shimInstalled = false
+
+async function ensureAdPruner(): Promise<boolean> {
+  if (adPrunerInstalled) return true
+  try {
+    await webFrame.executeJavaScript(buildAdPruneShim(adBlockEnabled), true)
+    adPrunerInstalled = true
+    return true
+  } catch {
+    return false
+  }
+}
+
 async function ensureShim(): Promise<boolean> {
+  await ensureAdPruner()
   if (shimInstalled) return true
   try {
     await webFrame.executeJavaScript(MAIN_WORLD_SHIM, true)
@@ -567,6 +708,7 @@ let activeVideo: HTMLVideoElement | null = null
 let desiredRate = 1
 let desiredMuted: boolean | null = true
 let desiredVolume: number | null = null
+let adMuteForced = false
 let readySent = false
 let firstFrameSent = false
 let lastThrottledEmit = 0
@@ -785,7 +927,7 @@ function bindVideo(video: HTMLVideoElement): void {
           }
         }
       }
-      if (type === 'volumechange' && desiredMuted === true && !video.muted) {
+      if (type === 'volumechange' && (desiredMuted === true || (adBlockEnabled && cachedInfo.adPlaying)) && !video.muted) {
         video.muted = true
       }
       if (type === 'timeupdate' || type === 'progress') {
@@ -816,6 +958,18 @@ async function pollPlayer(): Promise<void> {
   const info = await callMainWorld<MainWorldPlayerInfo>('window.__fy1YtBridge.readInfo()')
   if (info) {
     cachedInfo = info
+    if (activeVideo) {
+      if (adBlockEnabled && info.adPlaying) {
+        adMuteForced = true
+        if (!activeVideo.muted) activeVideo.muted = true
+        void callMainWorld('window.__fy1YtBridge.setMuted(true)')
+      } else if (adMuteForced) {
+        adMuteForced = false
+        const restoreMuted = desiredMuted ?? true
+        activeVideo.muted = restoreMuted
+        void callMainWorld(`window.__fy1YtBridge.setMuted(${restoreMuted ? 'true' : 'false'})`)
+      }
+    }
     const classified = classifyYouTubePlayabilityError({
       playabilityStatus: info.playabilityStatus,
       videoErrorCode: info.videoErrorCode,
@@ -867,6 +1021,7 @@ export interface YouTubeCommandRunnerDeps {
   setDesiredRate: (rate: number) => void
   setFrameSampling: (config: { enabled: boolean; maxWidth: number; intervalMs: number }) => void
   captureFullFrame: (requestId: number, maxWidth: number) => void
+  setAdBlockEnabled?: (enabled: boolean) => void
   refreshState: () => Promise<void>
   emitSnapshot: () => Promise<void>
 }
@@ -956,6 +1111,9 @@ export function createYouTubeCommandRunner(deps: YouTubeCommandRunnerDeps): {
       case 'capture-frame':
         deps.captureFullFrame(Number(command.requestId) || 0, Number(command.maxWidth) || 3840)
         break
+      case 'set-adblock':
+        deps.setAdBlockEnabled?.(Boolean(command.enabled))
+        break
       case 'request-state':
         await deps.refreshState()
         break
@@ -999,6 +1157,16 @@ const commandRunner = createYouTubeCommandRunner({
     else stopFrameSamplingLoop()
   },
   captureFullFrame,
+  setAdBlockEnabled: enabled => {
+    adBlockEnabled = Boolean(enabled)
+    void webFrame.executeJavaScript(`window.__fy1YtAdBlockEnabled = ${adBlockEnabled ? 'true' : 'false'};`, true).catch(() => {})
+    if (!adBlockEnabled && adMuteForced && activeVideo) {
+      adMuteForced = false
+      const restoreMuted = desiredMuted ?? true
+      activeVideo.muted = restoreMuted
+      void callMainWorld(`window.__fy1YtBridge.setMuted(${restoreMuted ? 'true' : 'false'})`)
+    }
+  },
   refreshState: pollPlayer,
   emitSnapshot: emitImmediateSnapshot,
 })
@@ -1020,6 +1188,7 @@ function bootstrap(): void {
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  void ensureAdPruner()
   ipcRenderer.on(YOUTUBE_WEB_PLAYER_GUEST_CHANNEL, (_event, message: YouTubeHostToGuestMessage) => {
     void handleHostCommand(message)
   })

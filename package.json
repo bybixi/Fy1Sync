@@ -44,6 +44,7 @@
     "package:smoke": "node scripts/smoke-package.mjs"
   },
   "dependencies": {
+    "@ghostery/adblocker": "2.20.3",
     "@tanstack/react-virtual": "3.14.23",
     "hls.js": "1.6.16",
     "parse5": "8.0.1",

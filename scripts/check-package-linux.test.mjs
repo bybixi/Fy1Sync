@@ -46,7 +46,7 @@ test('DEB and TAR reject undeclared payload files', () => {
 test('Linux ASAR checks require exactly one hashed SPAN weights .bin and reject unlisted .bin assets', () => {
   const valid = [
     'package.json', 'electron', 'electron/main.cjs', 'electron/preload.cjs', 'electron/login-card-preload.cjs', 'electron/youtube-player-preload.cjs',
-    'electron/network-runtime.cjs', 'electron/icon.png', 'client', 'client/index.html', 'client/assets',
+    'electron/youtube-adblock.bin', 'electron/network-runtime.cjs', 'electron/icon.png', 'client', 'client/index.html', 'client/assets',
     'client/assets/index-abc123.js', 'client/assets/live-action-span-B1x2c3.bin',
   ]
   const verified = []

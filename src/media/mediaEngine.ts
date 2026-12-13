@@ -19,7 +19,7 @@ import { captureVideoFrame } from './frameCapture'
 import type { MediaControlTarget } from './playbackControls'
 import { AUTO_QUALITY, type QualityOption } from './quality'
 import { clampSeek, readTimebase, SEEK_TOLERANCE_SECONDS } from './timebase'
-import type { PlaybackDiagnosticInput } from './playbackDiagnostics'
+import { isNonPaintedParkedVideo, type PlaybackDiagnosticInput } from './playbackDiagnostics'
 import { YouTubeWebPlayerAttachment, type WebFrameListener } from './youtubeWebPlayer'
 import { errorDetails } from '../core/errorDetails'
 
@@ -247,10 +247,21 @@ interface RoleRuntime {
   wasPlayableReady: boolean
   /** Cached presentable state for synchronous recovery edge detection. */
   wasPresentable: boolean
+  /** Incremented when hls.js detaches/reattaches MediaSource on recoverMediaError(). */
+  mediaResetRevision: number
   /** Incremented when hls.js reports an internal hole/stall seek (`bufferSeekOverHole`/`bufferNudgeOnStall`). */
   hlsSeekErrorRevision: number
-  /** Latched on timeout, superseded unfinished seek, or starting while `element.seeking`; cleared on source reload/unload. */
-  hadUnsettledSeek: boolean
+  /**
+   * Unsettled seek recovery stage:
+   *   0 = clean
+   *   2 = unsettled (latched on timeout, superseded unfinished seek, or starting while `element.seeking`)
+   *   1 = one post-unsettled dispatched seek settled cleanly (no-ops stay ambiguous, next clean dispatched seek restores 0)
+   * Resets to 0 on load/unload, idle `seeked`, sustained smooth playback progress, or a clean stage-1 seek.
+   */
+  unsettledSeekStage: 0 | 1 | 2
+  /** Baseline media time used to prove smooth post-seek playback progression before clearing `hadUnsettledSeek`. */
+  unsettledRecoveryTime: number | null
+  unsettledRecoveryNativeSeekRev: number
   seekOutcomeSeq: number
   lastSeekOutcome: { seq: number; outcome: MediaSeekOutcome } | null
   continuity: number | null
@@ -301,6 +312,7 @@ export class MediaEngine {
   private readonly listeners = new Set<(state: EngineState) => void>()
   private readonly liveSealListeners = new Set<(role: SourceRole, tail: number) => void>()
   private readonly recoveredListeners = new Set<(role: SourceRole) => void>()
+  private readonly mediaResetListeners = new Set<(role: SourceRole) => void>()
   private readonly readinessDropListeners = new Set<(role: SourceRole) => void>()
   private readonly presentableListeners = new Set<(role: SourceRole) => void>()
   private readonly seekOutcomeByPromise = new WeakMap<Promise<boolean>, MediaSeekOutcome>()
@@ -330,8 +342,11 @@ export class MediaEngine {
         readinessDropRevision: 0,
         wasPlayableReady: false,
         wasPresentable: false,
+        mediaResetRevision: 0,
         hlsSeekErrorRevision: 0,
-        hadUnsettledSeek: false,
+        unsettledSeekStage: 0,
+        unsettledRecoveryTime: null,
+        unsettledRecoveryNativeSeekRev: 0,
         seekOutcomeSeq: 0,
         lastSeekOutcome: null,
         continuity: null, playingFragment: null, discontinuities: 0, playlistStart: null, playlistEnd: null, lastLiveTail: null, segmentDuration: null, partTargetDuration: null,
@@ -409,9 +424,19 @@ export class MediaEngine {
       const active = runtime.webAttachment ? runtime.webAttachment.video : runtime.element
       if (target !== active) return
       // Ignore a stale queued `seeked` from an older seek if a newer seek is still in flight.
-      if (event.type === 'seeked' && !target.seeking) this.resolveSeek(role)
+      if (event.type === 'seeked' && !target.seeking) {
+        const hadPending = runtime.pendingSeek !== null
+        this.resolveSeek(role)
+        // An idle `seeked` arriving when no engine seek is pending proves a previously timed-out
+        // browser seek has finished cleanly.
+        if (!hadPending && runtime.unsettledSeekStage > 0) {
+          runtime.unsettledSeekStage = 0
+          runtime.unsettledRecoveryTime = null
+        }
+      }
       if (event.type === 'seeking') {
         runtime.nativeSeekRevision++
+        runtime.unsettledRecoveryTime = null
       }
       if (event.type === 'ratechange') {
         const rate = target.playbackRate
@@ -480,7 +505,46 @@ export class MediaEngine {
           ? 'ready'
           : previous.status,
     })
+    this.trackUnsettledSeekRecovery(role)
     this.notify()
+  }
+
+  /**
+   * Clear `unsettledSeekStage` automatically once the target is no longer seeking, has no pending
+   * engine seek, and advances smoothly forward by at least 150 ms without another native `seeking`.
+   */
+  private trackUnsettledSeekRecovery(role: SourceRole): void {
+    const runtime = this.runtime.get(role)
+    if (!runtime || runtime.unsettledSeekStage === 0) return
+    const target = this.activeTarget(role)
+    if (
+      runtime.pendingSeek !== null
+      || target.seeking
+      || target.paused
+      || target.ended
+      || target.readyState < HAVE_FUTURE_DATA
+      || !Number.isFinite(target.currentTime)
+    ) {
+      runtime.unsettledRecoveryTime = null
+      return
+    }
+    if (
+      runtime.unsettledRecoveryTime === null
+      || runtime.unsettledRecoveryNativeSeekRev !== runtime.nativeSeekRevision
+    ) {
+      runtime.unsettledRecoveryTime = target.currentTime
+      runtime.unsettledRecoveryNativeSeekRev = runtime.nativeSeekRevision
+      return
+    }
+    const delta = target.currentTime - runtime.unsettledRecoveryTime
+    if (delta < 0 || delta > 5) {
+      runtime.unsettledRecoveryTime = target.currentTime
+      return
+    }
+    if (delta >= 0.15) {
+      runtime.unsettledSeekStage = 0
+      runtime.unsettledRecoveryTime = null
+    }
   }
 
   private isPlayableReady(state: RoleState, target: MediaControlTarget): boolean {
@@ -557,6 +621,12 @@ export class MediaEngine {
   onRecovered(listener: (role: SourceRole) => void): () => void {
     this.recoveredListeners.add(listener)
     return () => this.recoveredListeners.delete(listener)
+  }
+
+  /** Synchronously notified right before an in-place MediaSource reset (`recoverMediaError`). */
+  onMediaReset(listener: (role: SourceRole) => void): () => void {
+    this.mediaResetListeners.add(listener)
+    return () => this.mediaResetListeners.delete(listener)
   }
 
   /**
@@ -740,7 +810,7 @@ export class MediaEngine {
   /** Update descriptor metadata (e.g. refreshed quality options) without reloading media. */
   patchDescriptor(
     role: SourceRole,
-    patch: Partial<Pick<MediaDescriptor, 'sourceQualities' | 'sourceQuality' | 'videoCodec' | 'audioCodec' | 'bufferGeneration' | 'producerId' | 'lowLatency' | 'sourceNotes'>>,
+    patch: Partial<Pick<MediaDescriptor, 'sourceQualities' | 'sourceQuality' | 'videoCodec' | 'audioCodec' | 'bufferGeneration' | 'bufferRetainSeconds' | 'producerId' | 'lowLatency' | 'sourceNotes'>>,
   ): void {
     const existing = this.state[role].descriptor
     if (!existing || this.disposed) return
@@ -756,7 +826,8 @@ export class MediaEngine {
     this.teardown(role)
     const controller = new AbortController()
     runtime.attachmentAbort = controller
-    runtime.hadUnsettledSeek = false
+    runtime.unsettledSeekStage = 0
+    runtime.unsettledRecoveryTime = null
     runtime.liveHint = undefined
     runtime.hlsAudioTrack = null
     runtime.sawAudioTrackEntries = false
@@ -947,7 +1018,7 @@ export class MediaEngine {
           // streamer's restream is what a slow connection should give up first.
           const top = options[1]
           // A single rendition is already fixed; selecting it again restarts playlist loading.
-          if (top && options.length > 2 && (descriptor.platform === 'youtube' || descriptor.platform === 'twitch')) {
+          if (role === 'official' && top && options.length > 2 && (descriptor.platform === 'youtube' || descriptor.platform === 'twitch')) {
             queueMicrotask(() => { if (current()) this.setLevel(role, top.level) })
           }
           this.notify()
@@ -983,11 +1054,13 @@ export class MediaEngine {
         },
         onMediaReset: () => {
           if (!current()) return
+          runtime.mediaResetRevision++
           if (this.state[role].firstFrame) {
             this.commitRoleState(role, { ...this.state[role], firstFrame: false })
             this.watchFirstFrame(role, current)
             this.notify()
           }
+          for (const listener of this.mediaResetListeners) listener(role)
         },
         onRewindWindowExpired: () => {
           if (!current()) return
@@ -1100,7 +1173,8 @@ export class MediaEngine {
     runtime.observationRevision++
     this.teardown(role)
     runtime.webviewElement = null
-    runtime.hadUnsettledSeek = false
+    runtime.unsettledSeekStage = 0
+    runtime.unsettledRecoveryTime = null
     runtime.continuity = null
     runtime.discontinuities = 0
     runtime.liveHint = undefined
@@ -1135,6 +1209,7 @@ export class MediaEngine {
   playbackRevisions(role: SourceRole) {
     const {
       generation,
+      mediaResetRevision,
       observationRevision,
       discontinuities,
       continuityRevision,
@@ -1144,6 +1219,7 @@ export class MediaEngine {
     } = this.runtime.get(role)!
     return {
       generation,
+      mediaResetRevision,
       observationRevision,
       discontinuities,
       continuityRevision,
@@ -1166,14 +1242,16 @@ export class MediaEngine {
     playbackRate: number
   } {
     this.syncPlayableReadiness(role)
+    this.trackUnsettledSeekRecovery(role)
     const runtime = this.runtime.get(role)!
     const video = this.activeTarget(role)
     const ranges = video.buffered
     const seekable = video.seekable
     const quality = runtime.webAttachment ? null : video.getVideoPlaybackQuality?.()
+    const droppedFramesSuppressed = !runtime.webAttachment && isNonPaintedParkedVideo(video as HTMLVideoElement)
     const droppedFrames = runtime.webAttachment
       ? runtime.webAttachment.video.droppedVideoFrames
-      : (quality?.droppedVideoFrames ?? null)
+      : (droppedFramesSuppressed ? null : (quality?.droppedVideoFrames ?? null))
     const totalVideoFrames = runtime.webAttachment
       ? runtime.webAttachment.video.totalVideoFrames
       : (quality?.totalVideoFrames ?? null)
@@ -1188,6 +1266,7 @@ export class MediaEngine {
         + (runtime.fragment.phase === 'buffered' ? 0 : Math.max(0, performance.now() - runtime.fragmentAt)) } : null,
       error: runtime.diagnosticError ? { ...runtime.diagnosticError, ageMs: Math.max(0, performance.now() - runtime.diagnosticErrorAt) } : null,
       droppedFrames,
+      droppedFramesSuppressed,
       totalVideoFrames,
       generation: runtime.generation,
       discontinuities: runtime.discontinuities,
@@ -1251,7 +1330,7 @@ export class MediaEngine {
     const requestedDelta = Math.abs(element.currentTime - clamped)
     // A no-op seek fires no `seeked` event in some browsers, so it would hang.
     if (withinSeekThreshold(requestedDelta, noopTolerance) && !element.seeking) {
-      const clean = !runtime.hadUnsettledSeek && runtime.pendingSeek === null
+      const clean = runtime.unsettledSeekStage === 0 && runtime.pendingSeek === null
       return Promise.resolve(recordOutcome({
         ok: true,
         dispatched: false,
@@ -1268,9 +1347,10 @@ export class MediaEngine {
           ? Math.max(noopTolerance, requestedDelta * 0.5)
           : baseTolerance
 
-    const wasOverlapping = runtime.pendingSeek !== null || element.seeking || runtime.hadUnsettledSeek
+    const wasOverlapping = runtime.pendingSeek !== null || element.seeking || runtime.unsettledSeekStage === 2
     if (runtime.pendingSeek !== null || element.seeking) {
-      runtime.hadUnsettledSeek = true
+      runtime.unsettledSeekStage = 2
+      runtime.unsettledRecoveryTime = null
     }
 
     // A superseded seek is not a success: whoever awaited it asked for a position
@@ -1286,7 +1366,8 @@ export class MediaEngine {
       const finish = (outcome: MediaSeekOutcome) => resolve(recordOutcome(outcome))
       const timer = setTimeout(() => {
         runtime.pendingSeek = null
-        runtime.hadUnsettledSeek = true
+        runtime.unsettledSeekStage = 2
+        runtime.unsettledRecoveryTime = null
         runtime.webAttachment?.video.resetPendingSeek()
         this.readElement(role)
         finish({
@@ -1367,11 +1448,19 @@ export class MediaEngine {
     const ok = withinSeekThreshold(Math.abs(this.activeTarget(role).currentTime - pending.target), pending.tolerance)
     const nativeSeekDelta = runtime.nativeSeekRevision - pending.nativeSeekBefore
     const hlsErrorDuringSeek = runtime.hlsSeekErrorRevision !== pending.hlsSeekErrorBefore
-    const clean =
-      !pending.wasOverlapping
-      && nativeSeekDelta === 1
+    const singleCleanSeek =
+      nativeSeekDelta === 1
       && !hlsErrorDuringSeek
       && pending.generation === runtime.generation
+    const clean = !pending.wasOverlapping && singleCleanSeek
+    if (singleCleanSeek && !runtime.element.seeking) {
+      if (runtime.unsettledSeekStage === 2) {
+        runtime.unsettledSeekStage = 1
+      } else if (runtime.unsettledSeekStage === 1) {
+        runtime.unsettledSeekStage = 0
+        runtime.unsettledRecoveryTime = null
+      }
+    }
     pending.settle({
       ok,
       dispatched: true,
@@ -1561,6 +1650,7 @@ export class MediaEngine {
     this.listeners.clear()
     this.liveSealListeners.clear()
     this.recoveredListeners.clear()
+    this.mediaResetListeners.clear()
     this.readinessDropListeners.clear()
     this.presentableListeners.clear()
   }

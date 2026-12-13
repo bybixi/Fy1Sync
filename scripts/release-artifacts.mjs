@@ -10,7 +10,7 @@ const { version } = JSON.parse(await readFile(path.join(root, 'package.json'), '
 const directory = path.resolve(process.argv[2] ?? path.join(root, '.release'))
 const expected = expectedReleasePackages(version)
 const actual = (await readdir(directory)).filter(name => name !== 'SHA256SUMS.txt').sort()
-if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error(`发布产物必须完整且仅包含当前版本的 ${expected.length} 个安装/便携包`)
+if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error(`发布产物必须完整且仅包含当前版本的 ${expected.length} 个发布包`)
 const lines = []
 for (const name of expected) {
   const file = path.join(directory, name), info = await lstat(file)

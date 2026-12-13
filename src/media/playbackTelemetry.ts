@@ -16,6 +16,7 @@ import { apiClient } from '../app/apiClient'
 import { PLATFORM_LABEL } from '../core/mediaSources'
 import { SOURCE_ROLES, type PlatformId, type SourceRole } from '../core/types'
 import type { MediaEngine, RoleState, RoleStatus } from './mediaEngine'
+import type { MediaControlTarget } from './playbackControls'
 import {
   classifyPlaybackSmoothness,
   isNonPaintedParkedVideo,
@@ -92,6 +93,8 @@ export interface PlaybackTelemetrySnapshot {
 
 export interface PlaybackTelemetrySource {
   getEngine(): Pick<MediaEngine, 'element' | 'getState'> & {
+    controlTarget?: MediaEngine['controlTarget']
+    isWebPlayer?: MediaEngine['isWebPlayer']
     playbackRevisions?: (role: SourceRole) => {
       generation: number
       observationRevision: number
@@ -192,7 +195,7 @@ const RESET_MEDIA_EVENTS = ['pause', 'seeking', 'seeked', 'ratechange', 'emptied
 interface RoleMeter {
   sourceKey: string
   lastPlaybackRate: number
-  eventVideo: HTMLVideoElement | null
+  eventVideo: MediaControlTarget | null
   detachEvents: (() => void) | null
   rvfcHandle: number | null
   rvfcVideo: HTMLVideoElement | null
@@ -274,6 +277,14 @@ function buildSafeQualityLabel(
     return null
   }
 
+  if (descriptor.kind === 'youtube-web' && state.quality.length > 0) {
+    const candidate = activeQualityLabel(state.quality, state.level, state.autoLevel).trim()
+    if (!FORBIDDEN_LABEL_CHARS_RE.test(candidate) && SAFE_QUALITY_LABEL_RE.test(candidate)) {
+      return candidate
+    }
+    return state.level < 0 ? '自动' : null
+  }
+
   if (state.quality.length > 1) {
     const candidate = activeQualityLabel(state.quality, state.level, state.autoLevel).trim()
     if (!FORBIDDEN_LABEL_CHARS_RE.test(candidate) && SAFE_HLS_LABEL_RE.test(candidate)) {
@@ -312,10 +323,12 @@ export function describeRoleCodec(state: RoleState): RoleCodecSummary {
   let videoCodec: RoleCodecSummary['videoCodec'] = null
   if (descriptor.videoCodec === 'hevc' || selectedSource?.videoCodec === 'hevc' || /\bHEVC\b/i.test(qualityLabel ?? '')) {
     videoCodec = 'HEVC'
-  } else if (descriptor.videoCodec === 'av1' || selectedSource?.videoCodec === 'av1' || /\bAV1\b/i.test(qualityLabel ?? '')) {
+  } else if (descriptor.videoCodec === 'av1' || state.webVideoCodec === 'av1' || selectedSource?.videoCodec === 'av1' || /\bAV1\b/i.test(qualityLabel ?? '')) {
     videoCodec = 'AV1'
-  } else if (descriptor.videoCodec === 'vp9' || selectedSource?.videoCodec === 'vp9' || /\bVP9\b/i.test(qualityLabel ?? '')) {
+  } else if (descriptor.videoCodec === 'vp9' || state.webVideoCodec === 'vp9' || selectedSource?.videoCodec === 'vp9' || /\bVP9\b/i.test(qualityLabel ?? '')) {
     videoCodec = 'VP9'
+  } else if (state.webVideoCodec === 'h264') {
+    videoCodec = 'AVC'
   } else if (descriptor.platform && AVC_DEFAULT_PLATFORMS.has(descriptor.platform) && (selectedSource || state.status === 'ready')) {
     videoCodec = 'AVC'
   }
@@ -323,6 +336,8 @@ export function describeRoleCodec(state: RoleState): RoleCodecSummary {
   let audioCodec: RoleCodecSummary['audioCodec'] = null
   if (descriptor.audioCodec === 'eac3' || selectedSource?.audioCodec === 'eac3') {
     audioCodec = 'E-AC-3'
+  } else if (descriptor.kind === 'youtube-web' && (state.status === 'ready' || state.quality.length > 1)) {
+    audioCodec = 'Opus'
   } else if (descriptor.platform && AVC_DEFAULT_PLATFORMS.has(descriptor.platform) && (selectedSource || state.status === 'ready')) {
     audioCodec = 'AAC'
   }
@@ -516,7 +531,9 @@ export function formatTelemetrySummaryText(telemetry: PlaybackTelemetrySnapshot)
     const dvrRetainSuffix = item.dvrRetainSeconds !== null ? ` / ${Math.round(item.dvrRetainSeconds)}s` : ''
     const dvrText = item.dvrBufferSeconds !== null
       ? `${item.dvrBufferSeconds.toFixed(1)}s${dvrRetainSuffix}（${item.dvrBufferPhase ? BUFFER_PHASE_LABEL[item.dvrBufferPhase] : '未知'}）${llTag ? ` · ${llTag.label}` : ''}`
-      : '未启用'
+      : item.codec.attachMode === 'youtube-web'
+        ? '官网网页缓冲'
+        : '未启用'
     lines.push(`MSE 前向缓冲：${item.mseBufferAheadSeconds.toFixed(1)}s | 本地 DVR 缓冲：${dvrText}`)
     lines.push(`流畅度：${item.smoothness.hint}`)
     if (item.lastStall) {
@@ -639,11 +656,15 @@ export class PlaybackTelemetryCollector {
     this.listener = null
   }
 
+  private resolveTarget(engine: ReturnType<PlaybackTelemetrySource['getEngine']>, role: SourceRole): MediaControlTarget {
+    return typeof engine.controlTarget === 'function' ? engine.controlTarget(role) : engine.element(role)
+  }
+
   private attachMediaEvents(role: SourceRole): void {
     if (!this.running) return
-    let video: HTMLVideoElement
+    let video: MediaControlTarget
     try {
-      video = this.source.getEngine().element(role)
+      video = this.resolveTarget(this.source.getEngine(), role)
     } catch {
       return
     }
@@ -668,9 +689,11 @@ export class PlaybackTelemetryCollector {
 
   private attachFrameCallback(role: SourceRole, sessionToken: number): void {
     if (!this.running || sessionToken !== this.runToken) return
+    const engine = this.source.getEngine()
+    if (engine.isWebPlayer?.(role)) return
     let video: HTMLVideoElement
     try {
-      video = this.source.getEngine().element(role)
+      video = engine.element(role)
     } catch {
       return
     }
@@ -794,7 +817,8 @@ export class PlaybackTelemetryCollector {
     nowMs: number,
     collectorTimerLateMs: number,
   ): RoleTelemetrySnapshot {
-    const video = engine.element(role)
+    const isWebPlayer = typeof engine.isWebPlayer === 'function' && engine.isWebPlayer(role)
+    const video = this.resolveTarget(engine, role)
     const meter = this.meters[role]
     const revisions = typeof engine.playbackRevisions === 'function' ? engine.playbackRevisions(role) : null
     const revKey = revisions
@@ -850,7 +874,7 @@ export class PlaybackTelemetryCollector {
             ? 'active'
             : null
 
-    const suppressDrops = isNonPaintedParkedVideo(video)
+    const suppressDrops = !isWebPlayer && typeof HTMLVideoElement !== 'undefined' && video instanceof HTMLVideoElement && isNonPaintedParkedVideo(video)
     const quality = typeof video.getVideoPlaybackQuality === 'function' ? video.getVideoPlaybackQuality() : null
     const totalFrames = finiteNonNegative(quality?.totalVideoFrames)
     const droppedFrames = suppressDrops ? null : finiteNonNegative(quality?.droppedVideoFrames)

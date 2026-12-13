@@ -71,7 +71,7 @@ describe('backendRuntime savedRoomSystemNotice cold-start synchronization', () =
   afterEach(() => {
     vi.useRealTimers()
     for (const root of roots.splice(0)) {
-      fs.rmSync(root, { recursive: true, force: true })
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     }
   })
 

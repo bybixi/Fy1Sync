@@ -232,7 +232,9 @@ function RoleTelemetryCard({ item, isMain }: { item: RoleTelemetrySnapshot; isMa
   const dvrRetainSuffix = item.dvrRetainSeconds !== null ? ` / ${Math.round(item.dvrRetainSeconds)}s` : ''
   const dvrText = item.dvrBufferSeconds !== null
     ? `${item.dvrBufferSeconds.toFixed(1)}s${dvrRetainSuffix} · ${item.dvrBufferPhase ? BUFFER_PHASE_LABEL[item.dvrBufferPhase] : '未知'}`
-    : '未启用'
+    : item.codec.attachMode === 'youtube-web'
+      ? '官网网页缓冲'
+      : '未启用'
   const llTag = item.dvrBufferSeconds !== null
     ? formatDvrLowLatencyTag(item.dvrLowLatencyStatus, item.dvrPartTargetSeconds, item.dvrRetainSeconds)
     : null

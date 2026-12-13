@@ -55,6 +55,8 @@ export interface RoleState {
   autoLevel: number
   isLive: boolean
   attachMode: AttachMode | null
+  /** Active web-player codec snapshot when backed by YouTube official web player. */
+  webVideoCodec?: 'av1' | 'vp9' | 'h264'
   /** Where live playback rejoins (hls.js's sync point); null for VOD or before it is known. */
   livePosition: number | null
   /** Observed recent HLS segment duration in seconds; null for VOD or before playlist metadata arrives. */
@@ -904,6 +906,13 @@ export class MediaEngine {
           },
           onMetadata: (meta) => {
             if (!current()) return
+            const webVideoCodec = meta.videoCodec === 'av1' || meta.videoCodec === 'vp9' || meta.videoCodec === 'h264'
+              ? meta.videoCodec
+              : undefined
+            if (webVideoCodec !== undefined && this.state[role].webVideoCodec !== webVideoCodec) {
+              this.commitRoleState(role, { ...this.state[role], webVideoCodec })
+              this.notify()
+            }
             const nextCodec = meta.videoCodec === 'av1' || meta.videoCodec === 'vp9' ? meta.videoCodec : undefined
             if (meta.videoCodec !== undefined && this.state[role].descriptor?.videoCodec !== nextCodec) {
               this.patchDescriptor(role, { videoCodec: nextCodec })

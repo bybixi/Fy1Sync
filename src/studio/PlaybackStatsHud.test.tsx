@@ -558,4 +558,67 @@ describe('PlaybackStatsHud', () => {
     expect(officialCard.querySelector('[data-metric="dvr-buffer"]')).toHaveTextContent('45.0s / 300s · 就绪')
     expect(officialCard.querySelector('[data-metric="dvr-low-latency"]')).toHaveAttribute('title', expect.stringContaining('保留约 5 分钟本地回看'))
   })
+
+  it('displays resolution, codec, FPS, forward buffer, and 官网网页缓冲 for youtube-web roles', async () => {
+    const session = makeSession()
+    const target = session.engine.controlTarget('official')
+    primeMediaElement(target as HTMLVideoElement, { currentTime: 120 })
+    Object.defineProperties(target, {
+      videoWidth: { configurable: true, get: () => 3840 },
+      videoHeight: { configurable: true, get: () => 2160 },
+      paused: { configurable: true, get: () => false },
+      currentTime: { configurable: true, get: () => 120 },
+      buffered: { configurable: true, get: () => ({ length: 1, start: () => 110, end: () => 135 }) },
+      getVideoPlaybackQuality: {
+        configurable: true,
+        value: () => ({ creationTime: 0, totalVideoFrames: 1200, droppedVideoFrames: 2, corruptedVideoFrames: 0 }),
+      },
+    })
+    const engineGetState = session.engine.getState.bind(session.engine)
+    vi.spyOn(session.engine, 'getState').mockImplementation(() => {
+      const base = engineGetState()
+      return {
+        ...base,
+        official: {
+          ...base.official,
+          status: 'ready',
+          descriptor: {
+            kind: 'youtube-web',
+            url: 'https://www.youtube.com/watch?v=live4k',
+            input: 'https://www.youtube.com/watch?v=live4k',
+            label: 'YouTube PGL',
+            loop: false,
+            viaProxy: false,
+            platform: 'youtube',
+            videoCodec: 'vp9',
+          },
+          attachMode: 'youtube-web',
+          webVideoCodec: 'vp9',
+          quality: [{ level: 0, label: '2160p60' }],
+          level: 0,
+          autoLevel: 0,
+          firstFrame: true,
+        },
+      }
+    })
+    vi.spyOn(session.engine, 'controlTarget').mockReturnValue(target)
+    vi.spyOn(session.engine, 'isWebPlayer').mockImplementation(role => role === 'official')
+
+    render(
+      <Harness
+        session={session}
+        defaultOpen
+        readDecoderRuntime={async () => ({ mode: 'hardware', label: '硬件加速（自动解码）', detail: null })}
+      />,
+    )
+    await act(async () => { await Promise.resolve() })
+
+    const officialCard = within(screen.getByRole('region', { name: '播放统计信息' })).getByRole('region', { name: '画面播放统计' })
+    expect(officialCard).toHaveTextContent('3840×2160')
+    expect(officialCard).toHaveTextContent('2160p60')
+    expect(officialCard).toHaveTextContent('VP9')
+    expect(officialCard).toHaveTextContent('Opus')
+    expect(officialCard.querySelector('[data-metric="mse-buffer"]')).toHaveTextContent('15.0s')
+    expect(officialCard.querySelector('[data-metric="dvr-buffer"]')).toHaveTextContent('官网网页缓冲')
+  })
 })

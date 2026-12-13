@@ -807,4 +807,87 @@ describe('PlaybackTelemetryCollector', () => {
     expect(summary).toContain('本地 DVR 缓冲：45.0s / 300s（就绪） · 低延迟')
     expect(summary).toContain('本地 DVR 缓冲：20.0s / 90s（就绪）')
   })
+
+  it('reads telemetry from engine.controlTarget(role) for youtube-web roles and reports codec, quality FPS, and 官网网页缓冲', () => {
+    vi.useFakeTimers()
+    const hiddenDomVideo = makeMockVideo({ withRvfc: true })
+    hiddenDomVideo.setSize(0, 0)
+    hiddenDomVideo.setPaused(true)
+    hiddenDomVideo.setBuffered([])
+
+    const virtualControl = makeMockVideo({ withRvfc: false })
+    virtualControl.setSize(3840, 2160)
+    virtualControl.setPaused(false)
+    virtualControl.setTime(100)
+    virtualControl.setBuffered([[90, 112.5]])
+    virtualControl.setQuality(600, 1)
+
+    const commentaryVideo = makeMockVideo({ withRvfc: false })
+    const webState = makeRoleState('official', {
+      descriptor: {
+        kind: 'youtube-web',
+        url: 'https://www.youtube.com/watch?v=live4k',
+        input: 'https://www.youtube.com/watch?v=live4k',
+        label: 'YouTube PGL',
+        loop: false,
+        viaProxy: false,
+        platform: 'youtube',
+        videoCodec: 'vp9',
+      },
+      attachMode: 'youtube-web',
+      webVideoCodec: 'vp9',
+      quality: [
+        { level: -1, label: '自动' },
+        { level: 0, label: '2160p60' },
+        { level: 1, label: '1080p60' },
+      ],
+      level: 0,
+      autoLevel: 0,
+      firstFrame: true,
+    })
+
+    const engine: Pick<MediaEngine, 'element' | 'controlTarget' | 'isWebPlayer' | 'getState'> = {
+      element: (role) => (role === 'official' ? hiddenDomVideo.element : commentaryVideo.element),
+      controlTarget: (role) => (role === 'official' ? virtualControl.element : commentaryVideo.element),
+      isWebPlayer: (role) => role === 'official',
+      getState: (): EngineState => ({ official: webState, commentary: makeRoleState('commentary') }),
+    }
+    const collector = new PlaybackTelemetryCollector({
+      getEngine: () => engine,
+      getBuffers: () => ({ official: null, commentary: null }),
+      getDiagnostics: () => ({ official: null, commentary: null }),
+      readDecoderRuntime: async () => ({ mode: 'hardware', label: '硬件加速（自动解码）', detail: null }),
+      intervalMs: 500,
+    })
+
+    const snapshots: Array<ReturnType<PlaybackTelemetryCollector['sampleNow']>> = []
+    collector.start(snap => snapshots.push(snap))
+    expect(hiddenDomVideo.rvfcRequestCount()).toBe(0)
+
+    virtualControl.setTime(100.5)
+    virtualControl.setQuality(630, 1)
+    vi.advanceTimersByTime(500)
+
+    const latest = snapshots.at(-1)!
+    expect(latest.roles.official.videoWidth).toBe(3840)
+    expect(latest.roles.official.videoHeight).toBe(2160)
+    expect(latest.roles.official.paused).toBe(false)
+    expect(latest.roles.official.mseBufferAheadSeconds).toBeCloseTo(12, 1)
+    expect(latest.roles.official.fpsSource).toBe('quality')
+    expect(latest.roles.official.presentedFps).toBe(60)
+    expect(latest.roles.official.totalFrames).toBe(630)
+    expect(latest.roles.official.droppedFrames).toBe(1)
+    expect(latest.roles.official.codec).toMatchObject({
+      qualityLabel: '2160p60',
+      declaredFps: 60,
+      videoCodec: 'VP9',
+      audioCodec: 'Opus',
+      attachMode: 'youtube-web',
+    })
+    expect(latest.roles.official.smoothness.kind).toBe('smooth')
+
+    expect(describeRoleCodec({ ...webState, webVideoCodec: 'h264', descriptor: { ...webState.descriptor!, videoCodec: undefined } }).videoCodec).toBe('AVC')
+    expect(formatTelemetrySummaryText(latest)).toContain('本地 DVR 缓冲：官网网页缓冲')
+    collector.stop()
+  })
 })

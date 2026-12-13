@@ -7,12 +7,12 @@
   自动算出两路直播差了几秒, 把快的那一路延后, 让画面, 解说和弹幕落在同一时刻.
 </p>
 
-> **Fork 增强版说明（[bybixi/Fy1Sync](https://github.com/bybixi/Fy1Sync)）**：本分支基于上游 [Fy1ng/Fy1Sync](https://github.com/Fy1ng/Fy1Sync) `v0.9.0` 构建，新增 **YouTube 官网播放器（浏览器模式）**，在看 YouTube 直播时可自动切换至 Electron 加固内嵌官网 Web 播放器，绕开 `TVHTML5` 代理单线限速，实现 4K60 满速起播、即时切画质，并完整兼容 `v0.9.0` 的新分屏布局、五平台直播搜索、弹幕叠加、主播摄像头小窗、DVR 回退对齐、倍速追帧与自动对齐功能。
-> - **Fork 构建下载**：点击下方按钮或前往 [Releases 页面](https://github.com/bybixi/Fy1Sync/releases/latest) 下载 `Fy1Sync-0.9.3-*` 安装包（已通过 GitHub Actions 构建与测试）。
+> **Fork 增强版说明（[bybixi/Fy1Sync](https://github.com/bybixi/Fy1Sync)）**：本分支已同步合入上游 [Fy1ng/Fy1Sync](https://github.com/Fy1ng/Fy1Sync) `v0.9.2` 全部更新与社区 [PR #45](https://github.com/Fy1ng/Fy1Sync/pull/45)（自定义 YouTube CA 证书信任），并在其基础上新增 **YouTube 官网播放器（浏览器模式）**、**三层内置去广告（可开关，与代理 MITM 和平共存）** 与 **`Alt+I` 统计面板网页播放器遥测对接**，绕开 `TVHTML5` 代理单线限速，实现 4K60 满速起播、即时切画质，并完整兼容新分屏布局、自定义回看缓存、五平台搜索、弹幕叠加、主播摄像头小窗与自动对齐。
+> - **Fork 构建下载**：点击下方按钮或前往 [Releases 页面](https://github.com/bybixi/Fy1Sync/releases/latest) 下载 `Fy1Sync-0.9.4-*` 安装包（已通过 GitHub Actions 构建与测试）。
 
 <p align="center">
-  <a href="https://github.com/bybixi/Fy1Sync/releases/download/v0.9.3/Fy1Sync-0.9.3-win-x64-nsis.exe"><img src="https://img.shields.io/badge/Windows%20%E5%AE%89%E8%A3%85%E7%89%88-.exe%20%E7%9B%B4%E9%93%BE%E4%B8%8B%E8%BD%BD-6fd3a8?style=for-the-badge&labelColor=18181b" alt="下载 Windows 安装包 (.exe)"></a>
-  <a href="https://github.com/bybixi/Fy1Sync/releases/download/v0.9.3/Fy1Sync-0.9.3-win-x64-portable.zip"><img src="https://img.shields.io/badge/Windows%20%E5%85%8D%E5%AE%89%E8%A3%85-.zip%20%E4%BE%BF%E6%90%BA%E7%89%88-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 Windows 便携包 (.zip)"></a>
+  <a href="https://github.com/bybixi/Fy1Sync/releases/download/v0.9.4/Fy1Sync-0.9.4-win-x64-nsis.exe"><img src="https://img.shields.io/badge/Windows%20%E5%AE%89%E8%A3%85%E7%89%88-.exe%20%E7%9B%B4%E9%93%BE%E4%B8%8B%E8%BD%BD-6fd3a8?style=for-the-badge&labelColor=18181b" alt="下载 Windows 安装包 (.exe)"></a>
+  <a href="https://github.com/bybixi/Fy1Sync/releases/download/v0.9.4/Fy1Sync-0.9.4-win-x64-portable.zip"><img src="https://img.shields.io/badge/Windows%20%E5%85%8D%E5%AE%89%E8%A3%85-.zip%20%E4%BE%BF%E6%90%BA%E7%89%88-f3f0ea?style=for-the-badge&labelColor=18181b" alt="下载 Windows 便携包 (.zip)"></a>
 </p>
 
 <p align="center">

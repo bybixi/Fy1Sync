@@ -1,4 +1,6 @@
+import { X509Certificate, createSign, generateKeyPairSync } from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import { TEST_TLS_CERT } from '../server/networkTls.testFixture'
 import { describe, expect, it, vi } from 'vitest'
 import type { IpcMain, IpcMainInvokeEvent, Session, WebContents } from 'electron'
 
@@ -19,6 +21,7 @@ import {
   parseYouTubeWebPlayerTarget,
   sanitizeYouTubeUserAgent,
   toChromiumProxyConfig,
+  verifyYouTubeCustomCertificate,
   youtubeProxyConfigFromMedia,
 } from './youtubeWebPlayer'
 import {
@@ -50,12 +53,14 @@ function emptyLoginStatus(youtubeLoggedIn = false): LoginStatus {
 function createFakeSession() {
   const emitter = new EventEmitter()
   let beforeRequestHandler: ((details: { url: string }, cb: (resp: { cancel: boolean }) => void) => void) | null = null
+  let certVerifyProc: ((req: Parameters<typeof verifyYouTubeCustomCertificate>[0], cb: (code: number) => void) => void) | null = null
   const fakeSession = Object.assign(emitter, {
     getUserAgent: vi.fn(() => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/152.0.0.0 Fy1Sync/0.9.1 Electron/44.9.3 Safari/537.36'),
     setUserAgent: vi.fn(),
     setPermissionRequestHandler: vi.fn(),
     setPermissionCheckHandler: vi.fn(),
     setDevicePermissionHandler: vi.fn(),
+    setCertificateVerifyProc: vi.fn((proc: typeof certVerifyProc) => { certVerifyProc = proc }),
     setProxy: vi.fn().mockResolvedValue(undefined),
     clearStorageData: vi.fn().mockResolvedValue(undefined),
     clearCache: vi.fn().mockResolvedValue(undefined),
@@ -74,6 +79,11 @@ function createFakeSession() {
       let cancelled = false
       beforeRequestHandler?.({ url }, resp => { cancelled = resp.cancel })
       return cancelled
+    },
+    invokeCertVerify(req: Parameters<typeof verifyYouTubeCustomCertificate>[0]): number {
+      let result = -999
+      certVerifyProc?.(req, code => { result = code })
+      return result
     },
   }
 }
@@ -828,5 +838,245 @@ describe('installYouTubeWebPlayerIpc', () => {
 
     release()
     expect(ipc.removeHandler).toHaveBeenCalledWith(YOUTUBE_WEB_PLAYER_IPC_CHANNEL)
+  })
+})
+
+function derLen(length: number): Buffer {
+  if (length < 0x80) return Buffer.from([length])
+  const bytes: number[] = []
+  let value = length
+  while (value > 0) {
+    bytes.unshift(value & 0xff)
+    value >>= 8
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes])
+}
+
+function derTlv(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), derLen(content.length), content])
+}
+
+function derSeq(...items: Buffer[]): Buffer {
+  return derTlv(0x30, Buffer.concat(items))
+}
+
+function derSet(...items: Buffer[]): Buffer {
+  return derTlv(0x31, Buffer.concat(items))
+}
+
+function derOid(dotted: string): Buffer {
+  const parts = dotted.split('.').map(Number)
+  const out = [parts[0]! * 40 + parts[1]!]
+  for (const part of parts.slice(2)) {
+    const stack: number[] = [part & 0x7f]
+    let v = part >> 7
+    while (v > 0) {
+      stack.unshift((v & 0x7f) | 0x80)
+      v >>= 7
+    }
+    out.push(...stack)
+  }
+  return derTlv(0x06, Buffer.from(out))
+}
+
+function derRsaSha256AlgId(): Buffer {
+  return derSeq(derOid('1.2.840.113549.1.1.11'), derTlv(0x05, Buffer.alloc(0)))
+}
+
+function derName(cn: string): Buffer {
+  return derSeq(derSet(derSeq(derOid('2.5.4.3'), derTlv(0x0c, Buffer.from(cn, 'utf8')))))
+}
+
+function derGenTime(date: Date): Buffer {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const s = `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}${pad(date.getUTCHours())}${pad(date.getUTCMinutes())}${pad(date.getUTCSeconds())}Z`
+  return derTlv(0x18, Buffer.from(s, 'ascii'))
+}
+
+function createSignedTestX509(opts: {
+  serial: number
+  subjectCn: string
+  issuerCn: string
+  subjectSpkiDer: Buffer
+  issuerPrivateKeyPem: string
+  isCa: boolean
+  sanDns?: string[]
+  notBefore?: Date
+  notAfter?: Date
+}): X509Certificate {
+  const notBefore = opts.notBefore ?? new Date('2024-01-01T00:00:00Z')
+  const notAfter = opts.notAfter ?? new Date('2035-01-01T00:00:00Z')
+  const extList: Buffer[] = []
+  // BasicConstraints (2.5.29.19), critical
+  extList.push(derSeq(
+    derOid('2.5.29.19'),
+    derTlv(0x01, Buffer.from([0xff])),
+    derTlv(0x04, opts.isCa ? derSeq(derTlv(0x01, Buffer.from([0xff]))) : derSeq()),
+  ))
+  if (opts.sanDns && opts.sanDns.length > 0) {
+    const dnsEntries = opts.sanDns.map(name => derTlv(0x82, Buffer.from(name, 'ascii')))
+    extList.push(derSeq(derOid('2.5.29.17'), derTlv(0x04, derSeq(...dnsEntries))))
+  }
+  const tbs = derSeq(
+    derTlv(0xa0, derTlv(0x02, Buffer.from([0x02]))), // v3
+    derTlv(0x02, Buffer.from([opts.serial])),
+    derRsaSha256AlgId(),
+    derName(opts.issuerCn),
+    derSeq(derGenTime(notBefore), derGenTime(notAfter)),
+    derName(opts.subjectCn),
+    opts.subjectSpkiDer,
+    derTlv(0xa3, derSeq(...extList)),
+  )
+  const signer = createSign('RSA-SHA256')
+  signer.update(tbs)
+  const sig = signer.sign(opts.issuerPrivateKeyPem)
+  const certDer = derSeq(tbs, derRsaSha256AlgId(), derTlv(0x03, Buffer.concat([Buffer.from([0x00]), sig])))
+  return new X509Certificate(certDer)
+}
+
+describe('verifyYouTubeCustomCertificate & YouTubeWebPlayerController TLS trust', () => {
+  it('allows valid custom CA chains only for matching YouTube playback hosts and rejects mismatches', async () => {
+    const caKeys = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'der' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    })
+    const otherCaKeys = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'der' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    })
+    const leafKeys = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'der' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    })
+
+    const customCa = createSignedTestX509({
+      serial: 1,
+      subjectCn: 'Fy1Sync MITM Test CA',
+      issuerCn: 'Fy1Sync MITM Test CA',
+      subjectSpkiDer: caKeys.publicKey,
+      issuerPrivateKeyPem: caKeys.privateKey,
+      isCa: true,
+    })
+    const untrustedCa = createSignedTestX509({
+      serial: 2,
+      subjectCn: 'Other Untrusted CA',
+      issuerCn: 'Other Untrusted CA',
+      subjectSpkiDer: otherCaKeys.publicKey,
+      issuerPrivateKeyPem: otherCaKeys.privateKey,
+      isCa: true,
+    })
+    const ytLeaf = createSignedTestX509({
+      serial: 3,
+      subjectCn: '*.youtube.com',
+      issuerCn: 'Fy1Sync MITM Test CA',
+      subjectSpkiDer: leafKeys.publicKey,
+      issuerPrivateKeyPem: caKeys.privateKey,
+      isCa: false,
+      sanDns: ['www.youtube.com', '*.googlevideo.com'],
+    })
+    const expiredLeaf = createSignedTestX509({
+      serial: 4,
+      subjectCn: 'www.youtube.com',
+      issuerCn: 'Fy1Sync MITM Test CA',
+      subjectSpkiDer: leafKeys.publicKey,
+      issuerPrivateKeyPem: caKeys.privateKey,
+      isCa: false,
+      sanDns: ['www.youtube.com'],
+      notBefore: new Date('2020-01-01T00:00:00Z'),
+      notAfter: new Date('2021-01-01T00:00:00Z'),
+    })
+    const evilLeaf = createSignedTestX509({
+      serial: 5,
+      subjectCn: 'evil.example',
+      issuerCn: 'Fy1Sync MITM Test CA',
+      subjectSpkiDer: leafKeys.publicKey,
+      issuerPrivateKeyPem: caKeys.privateKey,
+      isCa: false,
+      sanDns: ['evil.example'],
+    })
+
+    const fixedNow = new Date('2026-06-01T00:00:00Z').getTime()
+    expect(verifyYouTubeCustomCertificate({
+      hostname: 'www.youtube.com',
+      certificate: { data: ytLeaf.toString() },
+      verificationResult: 'net::ERR_CERT_AUTHORITY_INVALID',
+      errorCode: -202,
+    }, customCa, fixedNow)).toBe(true)
+
+    expect(verifyYouTubeCustomCertificate({
+      hostname: 'rr3---sn-test.googlevideo.com',
+      certificate: { data: ytLeaf.toString() },
+      verificationResult: 'net::ERR_CERT_AUTHORITY_INVALID',
+      errorCode: -202,
+    }, customCa, fixedNow)).toBe(true)
+
+    // Wrong host on cert SAN
+    expect(verifyYouTubeCustomCertificate({
+      hostname: 'www.youtube.com',
+      certificate: { data: evilLeaf.toString() },
+      verificationResult: 'net::ERR_CERT_AUTHORITY_INVALID',
+      errorCode: -202,
+    }, customCa, fixedNow)).toBe(false)
+
+    // Non-YouTube host even with matching SAN
+    expect(verifyYouTubeCustomCertificate({
+      hostname: 'evil.example',
+      certificate: { data: evilLeaf.toString() },
+      verificationResult: 'net::ERR_CERT_AUTHORITY_INVALID',
+      errorCode: -202,
+    }, customCa, fixedNow)).toBe(false)
+
+    // Wrong CA
+    expect(verifyYouTubeCustomCertificate({
+      hostname: 'www.youtube.com',
+      certificate: { data: ytLeaf.toString() },
+      verificationResult: 'net::ERR_CERT_AUTHORITY_INVALID',
+      errorCode: -202,
+    }, untrustedCa, fixedNow)).toBe(false)
+
+    // Expired leaf
+    expect(verifyYouTubeCustomCertificate({
+      hostname: 'www.youtube.com',
+      certificate: { data: expiredLeaf.toString() },
+      verificationResult: 'net::ERR_CERT_DATE_INVALID',
+      errorCode: -201,
+    }, customCa, fixedNow)).toBe(false)
+
+    // Non-YouTube fixture SAN rejected
+    expect(verifyYouTubeCustomCertificate({
+      hostname: 'www.youtube.com',
+      certificate: { data: TEST_TLS_CERT },
+      verificationResult: 'net::ERR_CERT_AUTHORITY_INVALID',
+      errorCode: -202,
+    }, new X509Certificate(TEST_TLS_CERT), fixedNow)).toBe(false)
+
+    // Controller wires session.setCertificateVerifyProc when custom CA is configured
+    const fakeSess = createFakeSession()
+    const controller = new YouTubeWebPlayerController({
+      preloadPath: '/preload.cjs',
+      mediaOptions: () => DEFAULT_MEDIA_NETWORK,
+      loginStatus: async () => emptyLoginStatus(false),
+      injectYoutubeCookies: vi.fn().mockResolvedValue(undefined),
+      youtubeCertificate: async () => customCa,
+      createSession: () => fakeSess.session,
+    })
+
+    await controller.prepare('official', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ')
+    expect(fakeSess.spies.setCertificateVerifyProc).toHaveBeenCalledOnce()
+    expect(fakeSess.invokeCertVerify({
+      hostname: 'www.youtube.com',
+      certificate: { data: ytLeaf.toString() },
+      verificationResult: 'net::ERR_CERT_AUTHORITY_INVALID',
+      errorCode: -202,
+    })).toBe(0)
+    expect(fakeSess.invokeCertVerify({
+      hostname: 'www.youtube.com',
+      certificate: { data: evilLeaf.toString() },
+      verificationResult: 'net::ERR_CERT_AUTHORITY_INVALID',
+      errorCode: -202,
+    })).toBe(-3)
   })
 })

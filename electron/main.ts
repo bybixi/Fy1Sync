@@ -1624,11 +1624,14 @@ async function start(): Promise<void> {
   releaseEmbeddedLoginIpc = installEmbeddedLoginIpc(ipcMain, primaryContents, embeddedLogin)
   const releaseBrowserImportIpc = installBrowserImportIpc(ipcMain, primaryContents, browserImports)
   releaseLoginCardIpc = installLoginCardIpc(ipcMain, embeddedLogin)
+  let youtubeCaSnapshotPromise: Promise<import('node:crypto').X509Certificate | undefined> | undefined
+  const youtubeCaSnapshot = () => youtubeCaSnapshotPromise ??= configuredYouTubeCertificate(userDataDir)
   youtubeWebPlayer = new YouTubeWebPlayerController({
     preloadPath: join(__dirname, YOUTUBE_WEB_PLAYER_PRELOAD_FILENAME),
     mediaOptions: () => preferences.mediaOptions(),
     loginStatus: () => playbackLogins.loginStatus(),
     injectYoutubeCookies: target => logins.injectYoutubeCookies(target),
+    youtubeCertificate: youtubeCaSnapshot,
     stopBuffer: role => acquisition.stop(role),
     allowDevTools: !app.isPackaged && process.env.STREAM_SYNC_DEV === '1',
   })

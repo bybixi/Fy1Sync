@@ -930,16 +930,31 @@ export class YouTubeWebPlayerAttachment implements MediaAttachment {
       // Ignore ERR_ABORTED (-3) triggered by routine redirects/navigations and subframe errors.
       if (event.errorCode === -3 || event.isMainFrame === false) return
       this.clearReadyTimeout()
+      const code = event.errorCode
+      const isCertError = (typeof code === 'number' && code <= -200 && code >= -299)
+        || /ERR_CERT_|SSL_PROTOCOL_ERROR|CERTIFICATE/i.test(String(event.errorDescription ?? ''))
       const desc = typeof event.errorDescription === 'string' && event.errorDescription
         ? event.errorDescription
-        : `加载失败 (${event.errorCode ?? 'unknown'})`
+        : `加载失败 (${code ?? 'unknown'})`
+      if (isCertError) {
+        this.handlers.onError?.({
+          fatal: true,
+          message: `检测到 YouTube 网页播放器 HTTPS 证书校验失败 (${desc})`,
+          hint: '若开启了 MITM 解密代理，请在「设置 → 通用 → 网络 → YouTube CA 证书」导入代理 CA 并重启应用，或切换为原生缓冲模式',
+          detail: {
+            code: 'tls-certificate',
+            ...(typeof code === 'number' ? { errorCode: code } : {}),
+          },
+        })
+        return
+      }
       this.handlers.onError?.({
         fatal: true,
         message: `YouTube 官网播放器加载失败：${desc}`,
         hint: '请检查网络连接或切换为原生缓冲模式',
         detail: {
           code: 'playback-error',
-          ...(typeof event.errorCode === 'number' ? { errorCode: event.errorCode } : {}),
+          ...(typeof code === 'number' ? { errorCode: code } : {}),
         },
       })
     }

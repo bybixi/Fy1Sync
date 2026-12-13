@@ -1,4 +1,5 @@
-import { session, type CookiesSetDetails, type IpcMain, type IpcMainInvokeEvent, type ProxyConfig, type Session, type WebContents } from 'electron'
+import { X509Certificate } from 'node:crypto'
+import { session, type Certificate, type CookiesSetDetails, type IpcMain, type IpcMainInvokeEvent, type ProxyConfig, type Session, type WebContents } from 'electron'
 import type { MediaNetworkOptions } from '../server/mediaNetworkOptions'
 import { parseYouTubeUrl } from '../server/platforms/youtube'
 import type { SourceRole } from '../src/core/types'
@@ -270,11 +271,66 @@ interface ApprovedSlot {
   muted: boolean
 }
 
+export interface YouTubeCertificateVerifyRequest {
+  hostname: string
+  certificate: Pick<Certificate, 'data'> & { issuerCert?: Pick<Certificate, 'data'> & { issuerCert?: unknown } }
+  verificationResult: string
+  errorCode: number
+}
+
+function isCertificateValidAt(cert: X509Certificate, nowMs: number): boolean {
+  const from = cert.validFromDate.getTime()
+  const to = cert.validToDate.getTime()
+  return Number.isFinite(from) && Number.isFinite(to) && nowMs >= from && nowMs <= to
+}
+
+/**
+ * Strictly verify an untrusted Chromium TLS chain against the user-configured YouTube MITM CA.
+ * Only permits allowed YouTube playback hostnames whose leaf cert passes SAN/CN host checks,
+ * validity windows, and cryptographic signature verification chaining back to `caCert`.
+ */
+export function verifyYouTubeCustomCertificate(
+  request: YouTubeCertificateVerifyRequest,
+  caCert: X509Certificate,
+  nowMs = Date.now(),
+): boolean {
+  const host = typeof request.hostname === 'string' ? request.hostname.trim().toLowerCase() : ''
+  if (!host || !SUBFRAME_ALLOWED_SUFFIXES.some(suffix => hostMatchesSuffix(host, suffix))) {
+    return false
+  }
+  if (!caCert.ca || !isCertificateValidAt(caCert, nowMs)) return false
+  try {
+    let node: YouTubeCertificateVerifyRequest['certificate'] | undefined = request.certificate
+    if (!node?.data) return false
+    const leaf = new X509Certificate(node.data)
+    if (!isCertificateValidAt(leaf, nowMs) || !leaf.checkHost(host)) return false
+
+    let current = leaf
+    for (let depth = 0; depth < 8; depth += 1) {
+      if (current.raw.equals(caCert.raw) || current.verify(caCert.publicKey)) {
+        return true
+      }
+      const nextNode = node.issuerCert as YouTubeCertificateVerifyRequest['certificate'] | undefined
+      if (!nextNode?.data) break
+      const issuer = new X509Certificate(nextNode.data)
+      if (!issuer.ca || !isCertificateValidAt(issuer, nowMs) || !current.verify(issuer.publicKey)) {
+        return false
+      }
+      current = issuer
+      node = nextNode
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
 export interface YouTubeWebPlayerControllerOptions {
   preloadPath: string
   mediaOptions: () => Readonly<MediaNetworkOptions>
   loginStatus: () => Promise<LoginStatus>
   injectYoutubeCookies: (target: YoutubeCookieSession) => Promise<void>
+  youtubeCertificate?: () => Promise<X509Certificate | undefined>
   stopBuffer?: (role: SourceRole) => Promise<void>
   createSession?: (partition: string) => Session
   allowDevTools?: boolean
@@ -283,6 +339,8 @@ export interface YouTubeWebPlayerControllerOptions {
 export class YouTubeWebPlayerController {
   private ytSession: Session | null = null
   private sessionInitialized = false
+  private certVerifyInstalled = false
+  private customCaCert: X509Certificate | null = null
   private proxyAuth: YouTubeProxyAuth | undefined
   private readonly approved = new Map<SourceRole, ApprovedSlot>()
   private readonly pendingAttachRoles: SourceRole[] = []
@@ -292,6 +350,26 @@ export class YouTubeWebPlayerController {
   private readonly onDownload = (event: { preventDefault(): void }) => event.preventDefault()
 
   constructor(private readonly options: YouTubeWebPlayerControllerOptions) {}
+
+  private installCertificateVerifier(target: Session): void {
+    if (this.certVerifyInstalled || typeof target.setCertificateVerifyProc !== 'function') return
+    this.certVerifyInstalled = true
+    target.setCertificateVerifyProc((request, callback) => {
+      if (this.disposed) {
+        callback(-3)
+        return
+      }
+      if (request.verificationResult === 'net::OK') {
+        callback(0)
+        return
+      }
+      if (this.customCaCert && verifyYouTubeCustomCertificate(request, this.customCaCert)) {
+        callback(0)
+        return
+      }
+      callback(-3)
+    })
+  }
 
   private ensureSession(): Session {
     if (this.ytSession) return this.ytSession
@@ -366,6 +444,19 @@ export class YouTubeWebPlayerController {
     if (!target) throw new Error('请输入有效的 YouTube 直播或频道链接')
 
     const ytSession = this.ensureSession()
+    if (this.options.youtubeCertificate) {
+      let cert: X509Certificate | undefined
+      try {
+        cert = await this.options.youtubeCertificate()
+      } catch {
+        throw new Error('无法加载 YouTube CA 证书，请在设置中重新选择后重启应用')
+      }
+      if (this.disposed) throw new Error('YouTube 网页播放器服务已关闭')
+      if (cert) {
+        this.customCaCert = cert
+        this.installCertificateVerifier(ytSession)
+      }
+    }
     const resolved = youtubeProxyConfigFromMedia(this.options.mediaOptions())
     this.proxyAuth = resolved.auth
     await ytSession.setProxy(resolved.proxyConfig)
@@ -479,6 +570,10 @@ export class YouTubeWebPlayerController {
     guest.on('will-frame-navigate', event => {
       if (!isAllowedYouTubeGuestNavigation(event.url, event.isMainFrame)) event.preventDefault()
     })
+    guest.on('certificate-error', (event, _url, _error, _certificate, callback) => {
+      event.preventDefault()
+      callback(false)
+    })
     guest.on('login', (event, _details, authInfo, callback) => {
       if (!authInfo.isProxy || !this.proxyAuth) return
       if (authInfo.host.toLowerCase() === this.proxyAuth.host && authInfo.port === this.proxyAuth.port) {
@@ -555,9 +650,12 @@ export class YouTubeWebPlayerController {
     this.pendingAttachRoles.length = 0
     this.guests.clear()
     this.proxyAuth = undefined
+    this.customCaCert = null
+    this.certVerifyInstalled = false
     if (this.ytSession) {
       try { this.ytSession.removeListener('will-download', this.onDownload) } catch { /* ignore */ }
       try { this.ytSession.webRequest.onBeforeRequest(null) } catch { /* ignore */ }
+      try { this.ytSession.setCertificateVerifyProc?.(null as never) } catch { /* ignore */ }
       await this.ytSession.closeAllConnections().catch(() => {})
       await Promise.allSettled([
         this.ytSession.clearStorageData(),
